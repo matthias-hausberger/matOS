@@ -1,0 +1,37 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "bsp_m5sticks3.c"
+        "matos_gfx.c"
+        "matos_config.c"
+        "matos_wifi_ota.c"
+        "matos_http.c"
+        "matos_mic_ptt.c"
+        "matos_walkie.c"
+        "matos_clockify.c"
+        "matos_ruler.c"
+        "matos_games.c"
+        "matos_weather.c"
+        "matos_pomodoro.c"
+        "matos_matty.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        driver
+        esp_driver_i2s
+        esp_driver_tsens
+        esp_driver_usb_serial_jtag
+        esp_lcd
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        esp_http_server
+        esp_https_ota
+        app_update
+        nvs_flash
+        esp_timer
+        bt
+        lwip
+        json
+        mbedtls
+)

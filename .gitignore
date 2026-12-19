@@ -1,0 +1,32 @@
+# Tools & binaries
+.tools/
+firmwares/*.bin
+firmwares/*.elf
+firmwares/*.json
+!firmwares/.gitkeep
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node / frontend builds (dist/companion = Companion web app + firmware copied at build time)
+node_modules/
+dist/
+release-firmwares/
+*.tsbuildinfo
+.wrangler/
+
+# ESP-IDF builds & local secrets
+firmware/matos/build/
+firmware/matos/sdkconfig
+firmware/matos/sdkconfig.old
+firmware/matos/secrets.defaults
+server/device_config.json
+server/emulator_env.json
+server/paired_devices.json
+
+# OS / Editor
+.DS_Store
+*.log

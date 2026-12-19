@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "esp32-matos-companion",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "matoscompanion.mattxp.com", "custom_domain": true }
+  ],
+  // Static files only: no `main` script, so the Worker has no server code and nothing can act as an API.
+  // dist/companion = the Companion web app (`pnpm build`) plus firmware/ (release files copied from GitHub at build time).
+  "assets": {
+    "directory": "./dist/companion",
+    "not_found_handling": "single-page-application"
+  }
+}

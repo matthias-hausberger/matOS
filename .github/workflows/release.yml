@@ -1,0 +1,166 @@
+name: Release MatOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.11.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-firmware:
+    name: Build generic MatOS firmware (ESP32-S3)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.4
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Check tag against MATOS_VERSION
+        id: ver
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          VER="${TAG#v}"
+          SRC_VER="$(sed -nE 's/^#define[[:space:]]+MATOS_VERSION[[:space:]]+"([^"]+)".*/\1/p' firmware/matos/main/main.c)"
+          if [[ "$VER" != "$SRC_VER" ]]; then
+            echo "Tag $TAG does not match MATOS_VERSION \"$SRC_VER\" in firmware/matos/main/main.c" >&2
+            exit 1
+          fi
+          LOW="$(echo "$TAG" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$LOW" == *alpha* || "$LOW" == *beta* || "$LOW" == *rc* || "$LOW" == *nightly* || "$LOW" == *dev* ]]; then
+            PRE=true
+          else
+            PRE=false
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build generic firmware (no secrets baked in)
+        working-directory: firmware/matos
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          rm -f sdkconfig secrets.defaults
+          idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" set-target esp32s3
+          idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults" build
+
+      - name: Package full image, OTA image and manifest.json
+        working-directory: firmware/matos
+        shell: bash
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          . "$IDF_PATH/export.sh"
+          mkdir -p ../../release-firmwares
+          python3 - <<'PY'
+          import hashlib, json, os, shutil, subprocess, sys
+          from pathlib import Path
+
+          build_dir = Path("build")
+          out_dir = Path("../../release-firmwares")
+          fargs = json.loads((build_dir / "flasher_args.json").read_text())
+          fs = fargs.get("flash_settings", {})
+
+          full = out_dir / "MatOS-m5sticks3.bin"
+          ota = out_dir / "MatOS-m5sticks3-ota.bin"
+          cmd = [
+              sys.executable, "-m", "esptool", "--chip", "esp32s3", "merge_bin",
+              "-o", str(full),
+              "--flash_mode", fs.get("flash_mode", "dio"),
+              "--flash_size", fs.get("flash_size", "8MB"),
+          ]
+          for offset, rel in sorted(fargs["flash_files"].items(), key=lambda kv: int(kv[0], 16)):
+              cmd.extend([offset, str(build_dir / rel)])
+          subprocess.run(cmd, check=True)
+          shutil.copy2(build_dir / "matos.bin", ota)
+
+          tag = os.environ["TAG"]
+          base = f"https://github.com/{os.environ['REPO']}/releases/download/{tag}"
+
+          def entry(path: Path) -> dict:
+              data = path.read_bytes()
+              return {
+                  "file": path.name,
+                  "url": f"{base}/{path.name}",
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+
+          manifest = {
+              "name": "MatOS",
+              "version": os.environ["VERSION"],
+              "tag": tag,
+              "prerelease": os.environ["PRERELEASE"] == "true",
+              "ota": entry(ota),
+              "full": entry(full),
+          }
+          (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          PY
+          ls -lh ../../release-firmwares
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: matos-firmware
+          path: release-firmwares/*
+
+  publish-release:
+    name: Publish GitHub release
+    needs: build-firmware
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: matos-firmware
+          path: release-assets
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-firmware.outputs.tag }}
+          name: MatOS ${{ needs.build-firmware.outputs.tag }}
+          prerelease: ${{ needs.build-firmware.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ### MatOS firmware for the M5StickS3
+            - **Install or update in the browser:** open https://matoscompanion.mattxp.com in Chrome or Edge and connect the stick over USB-C or Bluetooth.
+            - **Update without a computer:** on the stick, open the OTA screen and choose *Update from GitHub* (needs Wi-Fi).
+
+            ### Files
+            - `MatOS-m5sticks3.bin` — full 8 MB flash image from `0x0` (blank or brand-new sticks).
+            - `MatOS-m5sticks3-ota.bin` — app-only image for Wi-Fi and Bluetooth updates.
+            - `manifest.json` — version, sizes and SHA-256 checksums of both images.
+          files: |
+            release-assets/MatOS-m5sticks3.bin
+            release-assets/MatOS-m5sticks3-ota.bin
+            release-assets/manifest.json
+
+  # Releases created with GITHUB_TOKEN don't trigger other workflows, so redeploy the Companion from here.
+  deploy:
+    name: Deploy Companion with the new release
+    needs: publish-release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deploy.yml
+    secrets: inherit

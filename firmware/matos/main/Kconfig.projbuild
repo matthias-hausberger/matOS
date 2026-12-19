@@ -1,0 +1,95 @@
+menu "MatOS Configuration"
+
+config MATOS_CONFIG_SHA
+    string "Flash Config-JSON SHA-8 Hash"
+    default ""
+    help
+        Auto-generated 8-char hash of Flash Config-JSON for OTA change detection.
+
+config MATOS_WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+    help
+        Wi-Fi network SSID. Empty by default: set Wi-Fi in the Companion (the emulator gets its network at boot).
+
+config MATOS_WIFI_PASSWORD
+    string "Wi-Fi Password"
+    default ""
+    help
+        Wi-Fi network password.
+
+config MATOS_WIFI_LIST
+    string "Predefined Wi-Fi Networks JSON"
+    default ""
+    help
+        Optional JSON array of {"ssid":"...","password":"..."} networks tried in order on boot.
+
+config MATOS_COMPANION_PORT
+    int "MatOS Studio Companion HTTP Port"
+    default 8765
+    help
+        HTTP port where MatOS Studio runs (OTA + Clockify proxy).
+
+config MATOS_OTA_URL
+    string "MatOS Studio OTA Binary URL"
+    default "http://192.168.4.1:8765/api/ota/matos.bin"
+    help
+        URL where MatOS Studio serves the latest MatOS OTA binary.
+        192.168.4.1 is the host gateway inside esp-emu; replace with your Mac LAN IP on real hardware.
+
+config MATOS_GITHUB_REPO
+    string "GitHub repository with MatOS firmware releases (owner/name)"
+    default "matthias-hausberger/matOS"
+    help
+        "GitHub Update" on the stick reads https://github.com/<repo>/releases/latest/download/manifest.json
+        and installs the OTA image it points to.
+
+config MATOS_AUDIO_HOST
+    string "MatOS Studio Audio UDP Host"
+    default "192.168.4.1"
+    help
+        Host IP where MatOS Studio listens for Wi-Fi Push-to-Talk UDP audio packets.
+
+config MATOS_AUDIO_PORT
+    int "MatOS Studio Audio UDP Port"
+    default 8766
+    help
+        UDP port where MatOS Studio receives Push-to-Talk PCM audio packets.
+
+config MATOS_CLOCKIFY_API_KEY
+    string "Clockify API Key (default, override via NVS/Companion)"
+    default ""
+
+config MATOS_CLOCKIFY_WORKSPACE_ID
+    string "Clockify Workspace ID"
+    default ""
+
+config MATOS_CLOCKIFY_USER_ID
+    string "Clockify User ID"
+    default ""
+
+config MATOS_CLOCKIFY_PROJECT_ID
+    string "Clockify Default Project ID"
+    default ""
+
+config MATOS_CLOCKIFY_PROJECT_NAME
+    string "Clockify Default Project Name"
+    default "No Project"
+
+config MATOS_CLOCKIFY_DESCRIPTION
+    string "Clockify Default Entry Description"
+    default "Working on M5StickS3"
+
+config MATOS_WEATHER_LOCATION
+    string "Weather Location Name"
+    default "Vienna"
+
+config MATOS_WEATHER_LAT
+    string "Weather Latitude"
+    default "48.2082"
+
+config MATOS_WEATHER_LON
+    string "Weather Longitude"
+    default "16.3738"
+
+endmenu

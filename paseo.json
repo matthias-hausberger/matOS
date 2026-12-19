@@ -1,0 +1,15 @@
+{
+  "worktree": {
+    "setup": "./tools/setup.sh"
+  },
+  "scripts": {
+    "dev": {
+      "type": "service",
+      "command": "pnpm dev"
+    },
+    "companion-web": {
+      "type": "service",
+      "command": "pnpm --filter matos-studio exec vite --mode web --host 127.0.0.1 --port \"${PASEO_PORT:-5174}\" --strictPort"
+    }
+  }
+}
