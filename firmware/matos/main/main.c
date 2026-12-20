@@ -26,7 +26,7 @@
 #include "matos_weather.h"
 #include "matos_wifi_ota.h"
 
-#define MATOS_VERSION "0.11.4-beta.1"
+#define MATOS_VERSION "0.11.4-beta.2"
 
 static const char *TAG = "MatOS";
 
@@ -583,6 +583,30 @@ static void render_games_menu(int game_sel, const bsp_buttons_t *btn,
 
 // --- Layer 2: Multi-Layer Settings Hub ---
 
+// Compact version for narrow lines: "0.11.4-beta.1" -> "0.11.4b1", "-alpha.2" -> "a2", "-rc.1" -> "rc1"
+static void short_ver(const char *v, char *out, size_t n) {
+    if (*v == 'v' || *v == 'V') v++;
+    int core = (int)strcspn(v, "-+");
+    snprintf(out, n, "%.*s", core, v);
+    if (v[core] != '-') return;
+    const char *pre = v + core + 1;
+    const char *num = pre + strcspn(pre, "0123456789+");
+    char tag[4];
+    if (strncmp(pre, "beta", 4) == 0) snprintf(tag, sizeof(tag), "b");
+    else if (strncmp(pre, "alpha", 5) == 0) snprintf(tag, sizeof(tag), "a");
+    else if (strncmp(pre, "rc", 2) == 0) snprintf(tag, sizeof(tag), "rc");
+    else snprintf(tag, sizeof(tag), "-%.2s", pre);
+    size_t len = strlen(out);
+    if (len < n) snprintf(out + len, n - len, "%s%.*s", tag, (int)strcspn(num, ".+"), num);
+}
+
+// The full version if it has at most max_chars characters, else the compact one
+static void fit_ver(const char *v, int max_chars, char *out, size_t n) {
+    if (*v == 'v' || *v == 'V') v++;
+    if ((int)strlen(v) <= max_chars) snprintf(out, n, "%s", v);
+    else short_ver(v, out, n);
+}
+
 static void render_settings_menu(int set_sel, const bsp_buttons_t *btn,
                                  const bsp_power_data_t *pwr, const matos_net_state_t *net,
                                  const matos_mic_state_t *mic, const matos_pair_state_t *pair) {
@@ -620,7 +644,9 @@ static void render_settings_menu(int set_sel, const bsp_buttons_t *btn,
     snprintf(subs[2], sizeof(subs[2]), "B:%s U:%s", d_bat, d_usb);
     snprintf(subs[3], sizeof(subs[3]), "B:%s U:%s", o_bat, o_usb);
     snprintf(subs[4], sizeof(subs[4]), "%umV (%d%%)", pwr->battery_mv, pwr->battery_pct);
-    snprintf(subs[5], sizeof(subs[5]), "MatOS v" MATOS_VERSION);
+    char sv[20];
+    fit_ver(MATOS_VERSION, 14, sv, sizeof(sv));
+    snprintf(subs[5], sizeof(subs[5]), "v%s", sv);
     uint16_t cols[SETTINGS_COUNT] = {pair->paired ? COL_GREEN : COL_TEAL, COL_SKY, COL_ORANGE, COL_RED, COL_GREEN, COL_VIOLET};
 
     for (int i = 0; i < SETTINGS_COUNT; i++) {
@@ -685,10 +711,16 @@ static void render_settings_studio(int studio_sel, const bsp_buttons_t *btn,
     const char *names[STUDIO_MENU_COUNT] = {"Pairing", "Software Update"};
     char subs[STUDIO_MENU_COUNT][24];
     snprintf(subs[0], sizeof(subs[0]), "%.15s", pair->paired ? (strlen(pair->studio_name) ? pair->studio_name : "Paired") : "Not paired");
+    char sv[20];
     if (net->sw_checked && net->sw_update_avail) {
-        snprintf(subs[1], sizeof(subs[1]), "New: v%.12s", net->sw_latest_ver);
+        fit_ver(net->sw_latest_ver, 9, sv, sizeof(sv));
+        snprintf(subs[1], sizeof(subs[1]), "New: v%.17s", sv);
     } else {
-        snprintf(subs[1], sizeof(subs[1]), "v%.10s %s", MATOS_VERSION, channel_label(matos_config_get_update_channel()));
+        // 15 characters fit next to the chevron; the channel goes first when space runs out
+        const char *chl = channel_label(matos_config_get_update_channel());
+        fit_ver(MATOS_VERSION, 13 - (int)strlen(chl), sv, sizeof(sv));
+        if (strlen(sv) + strlen(chl) + 2 <= 15) snprintf(subs[1], sizeof(subs[1]), "v%s %s", sv, chl);
+        else snprintf(subs[1], sizeof(subs[1]), "v%s", sv);
     }
 
     uint16_t cols[STUDIO_MENU_COUNT] = {
@@ -1018,8 +1050,10 @@ static void render_sw_update(const bsp_buttons_t *btn, const bsp_power_data_t *p
         }
     }
 
-    char part[32];
-    snprintf(part, sizeof(part), "v%.14s %s", MATOS_VERSION, channel_label(matos_config_get_update_channel()));
+    char part[32], pv[20];
+    const char *chl = channel_label(matos_config_get_update_channel());
+    fit_ver(MATOS_VERSION, 17 - (int)strlen(chl), pv, sizeof(pv)); // 19 characters fit from x=12
+    snprintf(part, sizeof(part), "v%s %s", pv, chl);
     gfx_text(12, 104, part, COL_MUTED, 1);
 
     uint16_t ota_accent = (net->ota_mode == OTA_MODE_BLE)
@@ -1070,7 +1104,9 @@ static void render_sw_update(const bsp_buttons_t *btn, const bsp_power_data_t *p
         if (net->sw_config_changed) {
             gfx_text(15, 144, "New build ready", COL_ORANGE, 1);
         } else {
-            snprintf(line, sizeof(line), "NEW: v%.11s", net->sw_latest_ver);
+            char nv[20];
+            fit_ver(net->sw_latest_ver, 12, nv, sizeof(nv)); // 18 characters fit in the card
+            snprintf(line, sizeof(line), "NEW: v%.13s", nv);
             gfx_text(15, 144, line, COL_GREEN, 1);
         }
         snprintf(line, sizeof(line), "%.17s", net->sw_status);
@@ -1079,7 +1115,9 @@ static void render_sw_update(const bsp_buttons_t *btn, const bsp_power_data_t *p
         draw_footer("Check/Inst", "Chan/Back", btn);
     } else if (net->sw_checked) {
         gfx_text(15, 146, "Up to date!", COL_GREEN, 1);
-        snprintf(line, sizeof(line), "Latest v%.9s", net->sw_latest_ver);
+        char lv[20];
+        fit_ver(net->sw_latest_ver, 10, lv, sizeof(lv));
+        snprintf(line, sizeof(line), "Latest v%.11s", lv);
         gfx_text(15, 164, line, COL_MUTED, 1);
         draw_footer("Check", "Chan/Back", btn);
     } else {
@@ -1115,7 +1153,10 @@ static void render_update_channel(uint8_t ch, const bsp_buttons_t *btn, const bs
     if (net->sw_checking) {
         snprintf(st, sizeof(st), "%.20s", net->sw_status);
     } else if (net->sw_checked) {
-        snprintf(st, sizeof(st), net->sw_update_avail ? "New: v%.14s" : "Up to date", net->sw_latest_ver);
+        char nv[20];
+        fit_ver(net->sw_latest_ver, 15, nv, sizeof(nv));
+        if (net->sw_update_avail) snprintf(st, sizeof(st), "New: v%.15s", nv);
+        else snprintf(st, sizeof(st), "Up to date");
     } else {
         snprintf(st, sizeof(st), "%.20s", net->sw_status[0] ? net->sw_status : "Saved on change");
     }
@@ -2402,13 +2443,23 @@ static void show_update_notice_if_needed(void) {
         if (!drawn) {
             gfx_clear(COL_BG);
             gfx_text_centered(30, "UPDATED", COL_ORANGE, 3);
-            gfx_text_centered(78, "from", COL_MUTED, 1);
-            char vb[24];
-            snprintf(vb, sizeof(vb), "v%s", prev);
-            gfx_text_centered(94, vb, COL_MUTED, 2);
-            gfx_text_centered(130, "to", COL_MUTED, 1);
-            snprintf(vb, sizeof(vb), "v%s", cur);
-            gfx_text_centered(146, vb, COL_GREEN, 2);
+            gfx_text_centered(76, "from", COL_MUTED, 1);
+            // Large "v0.11.4" (11 characters fit at size 2), a prerelease tag like "beta.1" small below it
+            const char *vers[2] = {prev, cur};
+            const int ys[2] = {92, 138};
+            for (int k = 0; k < 2; k++) {
+                const char *v = vers[k];
+                int core = (int)strcspn(v, "-+");
+                uint16_t col = k ? COL_GREEN : COL_MUTED;
+                char vb[24];
+                snprintf(vb, sizeof(vb), "v%.*s", core, v);
+                gfx_text_centered(ys[k], vb, col, strlen(vb) <= 11 ? 2 : 1);
+                if (v[core] == '-') {
+                    snprintf(vb, sizeof(vb), "%.21s", v + core + 1);
+                    gfx_text_centered(ys[k] + 19, vb, col, 1);
+                }
+            }
+            gfx_text_centered(126, "to", COL_MUTED, 1);
             gfx_text_centered(205, "Press any button", COL_MUTED, 1);
             gfx_flush();
             drawn = true;
