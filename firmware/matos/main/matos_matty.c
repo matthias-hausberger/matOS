@@ -3328,24 +3328,6 @@ static float day_bright(float h) {
     return h < 12.0f ? smooth01((h - 4.5f) / 3.0f) : 1.0f - smooth01((h - 16.5f) / 3.0f);
 }
 
-// paints every arena pixel with (p - c) . u < lim
-static void fill_half(float cx, float cy, float ux, float uy, float lim, uint16_t col) {
-    for (int y = AY; y < AY + AH; y++) {
-        float dy = ((float)y + 0.5f - cy) * uy;
-        if (fabsf(ux) < 0.02f) {
-            if (dy < lim) gfx_hline(0, y, SW, col);
-            continue;
-        }
-        int xi = (int)floorf(cx + (lim - dy) / ux);
-        if (ux > 0) {
-            if (xi > 0) gfx_hline(0, y, xi > SW ? SW : xi, col);
-        } else {
-            int x0 = xi < 0 ? 0 : xi;
-            if (x0 < SW) gfx_hline(x0, y, SW - x0, col);
-        }
-    }
-}
-
 static void draw_decor(void) {
     float hf = hour_eff();
     wx_t w = wx_eff();
@@ -3355,25 +3337,19 @@ static void draw_decor(void) {
     int x, y;
     const float br = day_bright(hf), tw = 1.0f - fabsf(2.0f * br - 1.0f); // brightness, twilight weight
     uint16_t sky = 0;
-    if (!lit_now()) { // sky and a meadow whose horizon rises and sinks lazily with the tilt, like the clouds
+    if (!lit_now()) { // sky and a thin strip of grass fixed to the bottom edge of the screen (ignores the tilt)
         const uint16_t dusk = gfx_rgb(222, 120, 100);
         const uint16_t clear = wet ? gfx_rgb(96, 108, 130) : (overcast ? gfx_rgb(150, 160, 176) : gfx_rgb(120, 192, 246));
         sky = br < 0.5f ? gfx_blend(0, dusk, (uint8_t)(br * 2.0f * 255.0f)) : gfx_blend(dusk, clear, (uint8_t)((br - 0.5f) * 2.0f * 255.0f));
         gfx_fill_rect(AX, AY, AW, AH, sky);
-        const float cx = AX + AW * 0.5f, cy = AY + AH * 0.5f, cux = cosf(M.cang), cuy = sinf(M.cang);
-        float tu = 1e9f;
-        if (fabsf(cux) > 0.01f) tu = fminf(tu, AW * 0.5f / fabsf(cux));
-        if (fabsf(cuy) > 0.01f) tu = fminf(tu, AH * 0.5f / fabsf(cuy));
-        const float hz = (-16.0f - M.cphi) / 50.0f * (tu - 12.0f); // the horizon: height above the middle along the lazy "up"
-        if (tw > 0.05f) { // glow above the horizon at dawn and dusk
-            fill_half(cx, cy, cux, cuy, hz + 34.0f, gfx_blend(sky, dusk, (uint8_t)(tw * 70.0f)));
-            fill_half(cx, cy, cux, cuy, hz + 16.0f, gfx_blend(sky, dusk, (uint8_t)(tw * 140.0f)));
+        const int gy = AY + AH - 6; // top of the grass
+        if (tw > 0.05f) { // glow above the grass at dawn and dusk
+            gfx_fill_rect(AX, gy - 28, AW, 14, gfx_blend(sky, dusk, (uint8_t)(tw * 70.0f)));
+            gfx_fill_rect(AX, gy - 14, AW, 14, gfx_blend(sky, dusk, (uint8_t)(tw * 140.0f)));
         }
         const uint8_t gb = (uint8_t)(br * 255.0f);
-        fill_half(cx, cy, cux, cuy, hz, gfx_blend(0, gfx_rgb(126, 208, 112), gb));
-        fill_half(cx, cy, cux, cuy, hz - 6.0f, gfx_blend(0, gfx_rgb(92, 182, 92), gb));
-        fill_half(cx, cy, cux, cuy, hz - 20.0f, gfx_blend(0, gfx_rgb(70, 156, 78), gb));
-        fill_half(cx, cy, cux, cuy, hz - 46.0f, gfx_blend(0, gfx_rgb(54, 132, 66), gb));
+        gfx_fill_rect(AX, gy, AW, 2, gfx_blend(0, gfx_rgb(126, 208, 112), gb));
+        gfx_fill_rect(AX, gy + 2, AW, 4, gfx_blend(0, gfx_rgb(70, 156, 78), gb));
     }
     if (!overcast) {
         float f = day ? (hf - 6.0f) / 12.0f : (hf >= 18.0f ? hf - 18.0f : hf + 6.0f) / 12.0f;

@@ -26,7 +26,7 @@
 #include "matos_weather.h"
 #include "matos_wifi_ota.h"
 
-#define MATOS_VERSION "0.11.4-beta.4"
+#define MATOS_VERSION "0.11.4-beta.5"
 
 static const char *TAG = "MatOS";
 
