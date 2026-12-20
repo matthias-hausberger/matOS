@@ -32,6 +32,7 @@ export const CLOCKIFY_KEYS: Keys = [
 export const WISPR_KEYS: Keys = ["wispr_enabled", "wispr_hotkey"];
 export const APPS_KEYS: Keys = ["enabled_apps"];
 export const MATTY_KEYS: Keys = ["matty_sound", "matty_hat", "matty_color", "matty_item", "matty_time", "matty_weather", "matty_events"];
+export const UPDATE_KEYS: Keys = ["update_channel"];
 export const ALL_KEYS: Keys = [
   ...POWER_DISPLAY_KEYS,
   ...CONNECTIVITY_KEYS,
@@ -40,6 +41,7 @@ export const ALL_KEYS: Keys = [
   ...WISPR_KEYS,
   ...APPS_KEYS,
   ...MATTY_KEYS,
+  ...UPDATE_KEYS,
 ];
 
 export const CONFIG_KEY_LABELS: Record<keyof DeviceConfig, string> = {
@@ -78,6 +80,7 @@ export const CONFIG_KEY_LABELS: Record<keyof DeviceConfig, string> = {
   matty_time: "Matty Time",
   matty_weather: "Matty Weather",
   matty_events: "Matty Events",
+  update_channel: "Update Channel",
 };
 
 function pick(cfg: DeviceConfig, keys: Keys): Partial<DeviceConfig> {

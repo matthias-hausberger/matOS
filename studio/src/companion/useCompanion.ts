@@ -19,7 +19,7 @@ import {
 import { COMPANION_VERSION, IS_WEB, MAX_FW_VERSION, MIN_FW_VERSION } from "./env";
 import { useBleState, useSerialState } from "./hooks";
 import { EMPTY_PTT, PttStatus, useBlePtt } from "./ptt";
-import { downloadAsset, FirmwareRelease, latestFor, loadReleases, RemoteChannel } from "./releases";
+import { downloadAsset, FirmwareRelease, isRemoteChannel, latestFor, loadReleases, needsChange, RemoteChannel } from "./releases";
 import { serial, SerialState } from "./serial";
 import { allTokens, getToken, newToken, removeToken, setToken } from "./tokens";
 
@@ -62,6 +62,17 @@ const USB_UNKNOWN = "usb-stick";
 const WEB_STUDIO_NAME = "MatOS Companion";
 const CHANNEL_KEY = "matos.releaseChannel";
 const DEVICE_KEY = "matos.lastDeviceId";
+/** Local development: sticks the user connected over Wi-Fi (no automatic connections). */
+const WIFI_LINKS_KEY = "matos.wifiLinks";
+
+function loadWifiLinks(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(WIFI_LINKS_KEY) || "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
 const MONITOR_KEY = "matos.pttMonitor";
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -85,7 +96,8 @@ function sleep(ms: number) {
 function browserDevices(bleState: BleState, serialState: SerialState, tokens: Record<string, string>): DiscoveredDevice[] {
   const bleName = bleState.status !== "idle" ? bleState.name : null;
   const usbId = serialState.status !== "idle" ? serialState.deviceId ?? USB_UNKNOWN : null;
-  const ids = [...new Set([usbId, bleName].filter((x): x is string => Boolean(x)))];
+  // Sticks paired in this browser stay listed while offline, so they can be connected again
+  const ids = [...new Set([usbId, bleName, ...Object.keys(tokens)].filter((x): x is string => Boolean(x)))];
   return ids.map((id) => {
     const usb = id === usbId && serialState.status === "open";
     const bleUp = id === bleName && bleState.status === "connected";
@@ -197,18 +209,20 @@ export function useCompanion(local: LocalServer | null) {
   localRef.current = local;
 
   const refreshTokens = useCallback(() => setTokens(allTokens()), []);
+  const [wifiLinks, setWifiLinks] = useState<string[]>(loadWifiLinks);
+  const setWifiLink = useCallback((id: string, on: boolean) => {
+    setWifiLinks((prev) => {
+      const next = on ? [...new Set([...prev, id])] : prev.filter((x) => x !== id);
+      localStorage.setItem(WIFI_LINKS_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
   const appendOtaLog = useCallback((line: string) => setOtaLogs((p) => [...p.slice(-200), stamp(line)]), []);
   const appendFlashLog = useCallback((line: string) => setFlashLogs((p) => [...p.slice(-300), line]), []);
   /** Local development: build output of the server goes to both logs (a build can precede an update or a flash). */
   const appendBuildLog = useCallback((line: string) => {
     setFlashLogs((p) => [...p.slice(-300), line]);
     setOtaLogs((p) => [...p.slice(-200), line]);
-  }, []);
-
-  // Reconnect to a stick this browser already knows (no picker needed when Chrome allows it)
-  useEffect(() => {
-    if ("serial" in navigator) void serial.restore();
-    if ("bluetooth" in navigator) void ble.restore();
   }, []);
 
   // Local development: share pairing tokens with the server (it needs them for Wi-Fi)
@@ -243,11 +257,24 @@ export function useCompanion(local: LocalServer | null) {
   const devices = useMemo(() => {
     const fromBrowser = browserDevices(bleState, serialState, tokens);
     if (!local) return fromBrowser;
-    return mergeDevices(
-      local.devices.map((d) => ({ ...d, paired: Boolean(d.paired || tokens[d.id]) })),
-      fromBrowser
-    );
-  }, [bleState, serialState, tokens, local]);
+    const server = local.devices.map((d) => {
+      const out = { ...d, paired: Boolean(d.paired || tokens[d.id]) };
+      // Hardware on the LAN is only used once the user connected it over Wi-Fi
+      if (d.kind === "hardware" && d.transports.includes("wifi") && !wifiLinks.includes(d.id)) {
+        out.transports = d.transports.filter((t) => t !== "wifi");
+        out.online = out.transports.length > 0;
+        if (out.active_transport === "wifi") out.active_transport = null;
+      }
+      return out;
+    });
+    const known = new Set(server.map((d) => d.id));
+    return mergeDevices(server, fromBrowser.filter((d) => d.online || !known.has(d.id)));
+  }, [bleState, serialState, tokens, local, wifiLinks]);
+
+  /** Local development: the stick announces itself on the LAN and can be connected over Wi-Fi. */
+  const wifiReachable = (id: string) =>
+    Boolean(local?.devices.some((d) => d.id === id && d.kind === "hardware" && d.ip && d.transports.includes("wifi")));
+  const isWifiFor = (id: string) => wifiLinks.includes(id) && wifiReachable(id);
 
   const hardware = devices.filter((d) => d.kind === "hardware" || (d.kind === "emulator" && d.online));
   const selectedDevice =
@@ -292,9 +319,9 @@ export function useCompanion(local: LocalServer | null) {
 
   // --- Connections ---
 
-  const connectBluetooth = useCallback(async () => {
+  const connectBluetooth = useCallback(async (name?: string) => {
     try {
-      await ble.connect();
+      await ble.connect(name);
     } catch (e) {
       if (e instanceof DOMException && e.name === "NotFoundError") return; // picker closed
       throw e;
@@ -458,7 +485,8 @@ export function useCompanion(local: LocalServer | null) {
 
   /** After a fresh install: give the stick this Companion's pairing token (and, locally, the Studio's settings). */
   const provisionOverUsb = async (): Promise<string | null> => {
-    for (let i = 0; i < 20 && serial.current.status !== "open"; i++) await sleep(500);
+    // A stick put into download mode by hand often stays there until its power button is pressed: wait up to a minute
+    for (let i = 0; i < 120 && serial.current.status !== "open"; i++) await sleep(500);
     let cfg: Record<string, unknown> | null = null;
     for (let i = 0; i < 7 && !cfg; i++) {
       try {
@@ -511,6 +539,53 @@ export function useCompanion(local: LocalServer | null) {
     }
   };
 
+  // Software Update on the stick asks "its Studio" over Bluetooth; the web app answers from the GitHub release list.
+  // The channel comes from the stick's own setting; the image for a following BLE_READY uses the same release.
+  const stickReleaseRef = useRef<FirmwareRelease | null>(null);
+  const releasesRef = useRef(releases);
+  releasesRef.current = releases;
+  useEffect(() => {
+    if (!IS_WEB) return;
+    ble.onStudioRequest = async (path) => {
+      const u = new URL(path, "http://stick");
+      if (u.pathname !== "/api/ota/check") return null;
+      const ch = isRemoteChannel(u.searchParams.get("channel")) ? (u.searchParams.get("channel") as RemoteChannel) : "stable";
+      const cur = u.searchParams.get("v") || "0.0.0";
+      let list = releasesRef.current;
+      if (!list.length) {
+        try {
+          list = await loadReleases();
+          setReleases(list);
+        } catch {
+          return { status: 503, body: "Could not load the firmware list" };
+        }
+      }
+      const rel = latestFor(list, ch);
+      stickReleaseRef.current = rel;
+      const change = Boolean(rel && needsChange(rel.version, cur, ch));
+      appendOtaLog(
+        rel
+          ? `The stick checked for updates (${ch}): running v${cur}, latest v${rel.version}${change ? " - update available" : ""}.`
+          : `The stick checked for updates (${ch}): no ${ch} release yet.`
+      );
+      return {
+        status: 200,
+        body: JSON.stringify({
+          current_version: cur,
+          latest_version: rel?.version ?? "",
+          version_changed: change,
+          config_changed: false,
+          update_available: change,
+          summary: !rel ? `No ${ch} release` : change ? `New v${rel.version}` : "Up to date",
+          ...(rel ? { ota_url: rel.ota.url } : {}),
+        }),
+      };
+    };
+    return () => {
+      ble.onStudioRequest = null;
+    };
+  }, [appendOtaLog]);
+
   // An update started on the stick itself asks for the image over Bluetooth: serve it like a Companion-started one
   const stickUpdateRef = useRef<() => Promise<{ token: string; loadBinary: () => Promise<Uint8Array>; log: (l: string) => void } | null>>(
     async () => null
@@ -538,7 +613,7 @@ export function useCompanion(local: LocalServer | null) {
       };
     }
     try {
-      const rel = targetRelease();
+      const rel = stickReleaseRef.current ?? targetRelease();
       appendOtaLog(`Updating ${name} to v${rel.version}.`);
       return { token, log: appendOtaLog, loadBinary: () => downloadAsset(rel.ota) };
     } catch (e) {
@@ -645,6 +720,10 @@ export function useCompanion(local: LocalServer | null) {
     disconnectBluetooth: () => ble.disconnect(),
     connectUsb,
     disconnectUsb: () => serial.forget(),
+    wifiReachable,
+    isWifiFor,
+    connectWifi: (id: string) => setWifiLink(id, true),
+    disconnectWifi: (id: string) => setWifiLink(id, false),
     pairing: local?.pairing ?? null,
     pairWithPin,
     pairOverUsb,

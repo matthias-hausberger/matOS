@@ -19,6 +19,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
+        with:
+          # Production always serves main, also when a (pre-)release tag triggers this deploy
+          ref: main
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v6

@@ -51,6 +51,18 @@ export function latestFor(releases: FirmwareRelease[], channel: RemoteChannel): 
   return releases.find((r) => inChannel(r, channel)) ?? null;
 }
 
+const RANK: Record<RemoteChannel, number> = { stable: 0, beta: 1, alpha: 2 };
+
+/** Same rule as the stick: newer in the channel, or the running build is from a less stable channel than the selected one. */
+export function needsChange(latest: string, current: string, channel: RemoteChannel): boolean {
+  const c = compareSemver(latest, current);
+  return c > 0 || (c !== 0 && RANK[channelOf(current.replace(/^v/i, ""))] > RANK[channel]);
+}
+
+export function isRemoteChannel(v: unknown): v is RemoteChannel {
+  return v === "stable" || v === "beta" || v === "alpha";
+}
+
 export async function downloadAsset(asset: ReleaseAsset): Promise<Uint8Array> {
   const r = await fetch(asset.path);
   if (!r.ok) throw new Error(`Could not download ${asset.file} (${r.status}).`);

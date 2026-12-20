@@ -54,7 +54,15 @@ typedef struct {
     uint8_t matty_time;         // Matty time of day: 0 system (clock at the Weather location), 1 day, 2 night
     uint8_t matty_weather;      // Matty weather: 0 system (Weather tool), 1 sunny, 2 cloudy, 3 rain, 4 downpour, 5 storm, 6 snow
     uint8_t matty_events;       // Matty surprise events: 0 often (~5 min), 1 sometimes (~15 min, default), 2 rarely (~60 min)
+    uint8_t update_channel;     // Software Update: MATOS_CH_STABLE (default), MATOS_CH_BETA or MATOS_CH_ALPHA
 } matos_config_t;
+
+#define MATOS_CH_STABLE 0
+#define MATOS_CH_BETA   1
+#define MATOS_CH_ALPHA  2
+const char *matos_update_channel_name(uint8_t ch); // "stable" | "beta" | "alpha"
+uint8_t matos_config_get_update_channel(void);
+void matos_config_set_update_channel(uint8_t ch); // persisted at once
 
 #define MATOS_APP_CLOCKIFY (1u << 0)
 #define MATOS_APP_WEATHER  (1u << 1)
@@ -98,6 +106,7 @@ void matos_config_get_app_order(uint8_t out[8]); // Bit indices in Home order (e
 esp_err_t matos_config_save(const matos_config_t *cfg);
 char *matos_config_build_json(bool full); // caller frees
 bool matos_config_pair_token_ok(const char *token); // true iff the stick is paired and token matches
+bool matos_config_is_paired(void);                 // true iff a pair token is stored
 bool matos_config_apply_json(const char *json_str, bool trusted_local);
 void matos_config_start_http_server(void);
 void matos_config_start_usb_listener(void);

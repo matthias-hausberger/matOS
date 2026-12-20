@@ -3,6 +3,7 @@
 #include "esp_heap_caps.h"
 #include "matos_walkie.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -447,6 +448,8 @@ void matos_pair_unpair(void) {
 }
 
 void matos_pair_get_state(matos_pair_state_t *out) {
+    // A pair token written over USB-C or Bluetooth bypasses the Wi-Fi pairing flow; pick it up here
+    if (!s_pair.pairing && s_pair.paired != matos_config_is_paired()) sync_pair_state_from_config();
     *out = s_pair;
 }
 
@@ -614,7 +617,7 @@ void matos_wifi_touch_demand(void) {
 }
 
 void matos_wifi_tick_idle(bool allow_sleep) {
-    if (!allow_sleep || !s_net.active || s_net.ota_running || s_net.ota_checking || s_net.gh_checking || s_pair.pairing) return;
+    if (!allow_sleep || !s_net.active || s_net.ota_running || s_net.sw_checking || s_pair.pairing) return;
     // Never auto-sleep inside esp-emu virtual network (10.0.2.x / MatOS-Lab)
     if (strncmp(s_net.ip, "10.0.2.", 7) == 0 || strcmp(s_net.ssid, "MatOS-Lab") == 0) return;
     int64_t now_us = esp_timer_get_time();
@@ -1046,110 +1049,21 @@ bool matos_studio_wifi_reachable(void) {
     return (esp_timer_get_time() - s_last_studio_wifi_us) < 12000000LL;
 }
 
-static char s_ota_check_cur_ver[16] = "0.9.2";
+// --- Software Update: ask the Companion when one is connected (Bluetooth or Studio on this LAN), else GitHub ---
 
-static void ota_check_run(void) {
-    s_net.ota_checking = true;
-    s_net.ota_checked = false;
-    s_net.ota_update_avail = false;
-    snprintf(s_net.ota_status, sizeof(s_net.ota_status), "Checking Studio...");
-
-    matos_config_t cfg;
-    matos_config_get(&cfg);
-    if (strlen(cfg.companion_host) == 0) {
-        snprintf(s_net.ota_status, sizeof(s_net.ota_status), "Pair Studio first!");
-        s_net.ota_checking = false;
-        return;
-    }
-
-    uint16_t port = cfg.companion_port ? cfg.companion_port : 8765;
-    const char *active_sha = strlen(cfg.config_sha) ? cfg.config_sha : CONFIG_MATOS_CONFIG_SHA;
-    char url[192];
-    // Over BLE Proxy, Studio runs on the Mac itself (127.0.0.1); over Wi-Fi, use LAN companion_host
-    if (matos_ble_proxy_ready()) {
-        snprintf(url, sizeof(url), "http://127.0.0.1:%u/api/ota/check?v=%.12s&cfg=%.12s",
-                 (unsigned)port, s_ota_check_cur_ver, active_sha);
-    } else {
-        if (!s_net.connected) {
-            snprintf(s_net.ota_status, sizeof(s_net.ota_status), "Connecting Wi-Fi...");
-            matos_wifi_request();
-            // Up to 15 s for scan + DHCP (BLE coexistence slows the first connect)
-            for (int i = 0; i < 75 && !s_net.connected; i++) {
-                vTaskDelay(pdMS_TO_TICKS(200));
-            }
-        }
-        char dhost[16];
-        uint16_t dport = 0;
-        const char *chost = cfg.companion_host;
-        if (studio_discovered(dhost, sizeof(dhost), &dport, 4000)) {
-            chost = dhost;
-            if (dport) port = dport;
-        }
-        snprintf(url, sizeof(url), "http://%.48s:%u/api/ota/check?v=%.12s&cfg=%.12s",
-                 chost, (unsigned)port, s_ota_check_cur_ver, active_sha);
-    }
-
-    char resp[512] = {0};
-    matos_http_req_t req = {
-        .method = "GET",
-        .url = url,
-        .resp_buf = resp,
-        .resp_cap = sizeof(resp),
-    };
-    int status = matos_http_perform(&req);
-    if (status != 200 && !strstr(url, "127.0.0.1") && matos_ble_proxy_ready()) {
-        // LAN Studio not reachable (other network / stale IP) but the BLE proxy came up meanwhile -> ask via Bluetooth
-        snprintf(url, sizeof(url), "http://127.0.0.1:%u/api/ota/check?v=%.12s&cfg=%.12s",
-                 (unsigned)port, s_ota_check_cur_ver, active_sha);
-        memset(resp, 0, sizeof(resp));
-        status = matos_http_perform(&req);
-    }
-    if (status == 200 && strlen(resp) > 2) {
-        cJSON *root = cJSON_Parse(resp);
-        if (root) {
-            cJSON *j_lv = cJSON_GetObjectItem(root, "latest_version");
-            cJSON *j_vc = cJSON_GetObjectItem(root, "version_changed");
-            cJSON *j_cc = cJSON_GetObjectItem(root, "config_changed");
-            cJSON *j_ua = cJSON_GetObjectItem(root, "update_available");
-            cJSON *j_bn = cJSON_GetObjectItem(root, "build_needed");
-            cJSON *j_sm = cJSON_GetObjectItem(root, "summary");
-
-            s_net.ota_checked = true;
-            s_net.ota_version_changed = j_vc && cJSON_IsTrue(j_vc);
-            s_net.ota_config_changed  = j_cc && cJSON_IsTrue(j_cc);
-            s_net.ota_update_avail    = j_ua && cJSON_IsTrue(j_ua);
-            s_net.ota_build_needed    = j_bn && cJSON_IsTrue(j_bn);
-            if (j_lv && cJSON_IsString(j_lv)) {
-                strncpy(s_net.ota_latest_ver, j_lv->valuestring, sizeof(s_net.ota_latest_ver) - 1);
-                s_net.ota_latest_ver[sizeof(s_net.ota_latest_ver) - 1] = '\0';
-            }
-            if (j_sm && cJSON_IsString(j_sm)) {
-                strncpy(s_net.ota_summary, j_sm->valuestring, sizeof(s_net.ota_summary) - 1);
-                s_net.ota_summary[sizeof(s_net.ota_summary) - 1] = '\0';
-            }
-            snprintf(s_net.ota_status, sizeof(s_net.ota_status), "%.30s",
-                     strlen(s_net.ota_summary) ? s_net.ota_summary : (s_net.ota_update_avail ? "Update ready" : "Up to date"));
-            cJSON_Delete(root);
-        } else {
-            snprintf(s_net.ota_status, sizeof(s_net.ota_status), "Bad Studio reply");
-        }
-    } else {
-        snprintf(s_net.ota_status, sizeof(s_net.ota_status), "Studio offline (%d)", status);
-    }
-
-    s_net.ota_checking = false;
-}
-
-// --- GitHub releases: latest stable manifest.json -> version compare -> one-shot HTTPS OTA ---
-
-#define GH_MANIFEST_URL "https://github.com/" CONFIG_MATOS_GITHUB_REPO "/releases/latest/download/manifest.json"
-#define GH_MANIFEST_CAP 4096
+#define GH_RELEASES_URL "https://api.github.com/repos/" CONFIG_MATOS_GITHUB_REPO "/releases?per_page=15"
+#define GH_OTA_URL_FMT "https://github.com/" CONFIG_MATOS_GITHUB_REPO "/releases/download/%s/MatOS-m5sticks3-ota.bin"
+#define GH_RELEASES_CAP (96 * 1024)
 // GitHub answers release downloads with a 302 to a signed release-assets.githubusercontent.com URL of >1 KB;
 // esp_http_client must fit that whole request line into its TX buffer.
 #define GH_HTTP_TX_BUF 4096
 
-static char s_gh_ota_url[256] = "";
-static char s_gh_cur_ver[24] = "";
+static char s_sw_cur_ver[24] = "0.0.0";
+static char s_sw_ota_url[256] = ""; // https:// image of the version found by the last check (GitHub), if any
+
+static void sw_status(const char *msg) {
+    snprintf(s_net.sw_status, sizeof(s_net.sw_status), "%s", msg);
+}
 
 // Compares "X.Y.Z[-pre.release]" (leading 'v' ignored) like strcmp; a prerelease sorts before its release.
 static int semver_cmp(const char *a, const char *b) {
@@ -1191,6 +1105,85 @@ static int semver_cmp(const char *a, const char *b) {
     return (ea && eb) ? 0 : (ea ? -1 : 1);
 }
 
+// Channel of a version: no prerelease = stable, beta/rc = beta, anything else (alpha, nightly, dev) = alpha.
+static uint8_t release_channel_of(const char *ver) {
+    const char *pre = strchr(ver, '-');
+    if (!pre) return MATOS_CH_STABLE;
+    char low[24];
+    size_t n = 0;
+    for (pre++; *pre && *pre != '+' && n < sizeof(low) - 1; pre++) low[n++] = (char)tolower((unsigned char)*pre);
+    low[n] = '\0';
+    return (strstr(low, "beta") || strstr(low, "rc")) ? MATOS_CH_BETA : MATOS_CH_ALPHA;
+}
+
+// Newer in the channel, or the running build belongs to a less stable channel than the one now selected.
+static bool sw_needs_change(const char *latest, const char *cur, uint8_t ch) {
+    int c = semver_cmp(latest, cur);
+    return c > 0 || (c != 0 && release_channel_of(cur) > ch);
+}
+
+// Brings Wi-Fi up for the check (up to 15 s for scan + DHCP; BLE coexistence slows the first connect).
+static bool sw_wifi_up(void) {
+    if (s_net.connected) return true;
+    sw_status("Connecting Wi-Fi");
+    matos_wifi_request();
+    if (s_wifi_user_disabled) {
+        sw_status("Wi-Fi is OFF");
+        return false;
+    }
+    if (s_wifi_count == 0) {
+        sw_status("Set Wi-Fi first!");
+        return false;
+    }
+    for (int i = 0; i < 75 && !s_net.connected; i++) vTaskDelay(pdMS_TO_TICKS(200));
+    if (!s_net.connected) {
+        sw_status("Wi-Fi not found");
+        return false;
+    }
+    return true;
+}
+
+// Asks a Companion: over the Bluetooth proxy (host NULL: 127.0.0.1 is the Companion itself) or Studio on this LAN.
+// The reply follows Studio's /api/ota/check; the web Companion adds "ota_url" (the GitHub image of that version).
+static bool sw_companion_check(const matos_config_t *cfg, const char *host, uint16_t port) {
+    const char *sha = strlen(cfg->config_sha) ? cfg->config_sha : CONFIG_MATOS_CONFIG_SHA;
+    char url[224];
+    snprintf(url, sizeof(url), "http://%s:%u/api/ota/check?v=%.20s&cfg=%.12s&channel=%s", host ? host : "127.0.0.1",
+             (unsigned)port, s_sw_cur_ver, sha, matos_update_channel_name(cfg->update_channel));
+    sw_status(host ? "Asking Studio" : "Asking Companion");
+
+    char *resp = heap_caps_calloc(1, 768, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) return false;
+    matos_http_req_t req = {.method = "GET", .url = url, .resp_buf = resp, .resp_cap = 768};
+    int status = matos_http_perform(&req);
+    cJSON *root = (status == 200) ? cJSON_Parse(resp) : NULL;
+    free(resp);
+    ESP_LOGI(TAG, "Software Update check %s -> %d", url, status);
+    if (!root) return false;
+
+    cJSON *j_lv = cJSON_GetObjectItem(root, "latest_version");
+    cJSON *j_vc = cJSON_GetObjectItem(root, "version_changed");
+    cJSON *j_cc = cJSON_GetObjectItem(root, "config_changed");
+    cJSON *j_ua = cJSON_GetObjectItem(root, "update_available");
+    cJSON *j_sm = cJSON_GetObjectItem(root, "summary");
+    cJSON *j_url = cJSON_GetObjectItem(root, "ota_url");
+    s_net.sw_checked = true;
+    s_net.sw_update_avail = cJSON_IsTrue(j_ua);
+    s_net.sw_config_changed = cJSON_IsTrue(j_cc) && !cJSON_IsTrue(j_vc);
+    if (cJSON_IsString(j_lv)) snprintf(s_net.sw_latest_ver, sizeof(s_net.sw_latest_ver), "%s", j_lv->valuestring);
+    if (cJSON_IsString(j_url) && strncmp(j_url->valuestring, "https://", 8) == 0 &&
+        strlen(j_url->valuestring) < sizeof(s_sw_ota_url)) {
+        snprintf(s_sw_ota_url, sizeof(s_sw_ota_url), "%s", j_url->valuestring);
+    }
+    if (cJSON_IsString(j_sm) && j_sm->valuestring[0]) {
+        sw_status(j_sm->valuestring);
+    } else {
+        sw_status(s_net.sw_update_avail ? "Update ready" : "Up to date");
+    }
+    cJSON_Delete(root);
+    return true;
+}
+
 typedef struct {
     char *buf;
     int len;
@@ -1213,47 +1206,20 @@ static esp_err_t gh_http_event_cb(esp_http_client_event_t *evt) {
     return ESP_OK;
 }
 
-static void gh_check_run(void) {
-    s_net.gh_checked = false;
-    s_net.gh_update_avail = false;
-    s_net.gh_latest_ver[0] = '\0';
-    s_gh_ota_url[0] = '\0';
-
-    if (!s_net.connected) {
-        snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Connecting Wi-Fi");
-        matos_wifi_request();
-        if (s_wifi_user_disabled) {
-            snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Wi-Fi is OFF");
-            s_net.gh_checking = false;
-            return;
-        }
-        if (s_wifi_count == 0) {
-            snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Set Wi-Fi first!");
-            s_net.gh_checking = false;
-            return;
-        }
-        // Up to 15 s for scan + DHCP (BLE coexistence slows the first connect)
-        for (int i = 0; i < 75 && !s_net.connected; i++) {
-            vTaskDelay(pdMS_TO_TICKS(200));
-        }
-        if (!s_net.connected) {
-            snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Wi-Fi not found");
-            s_net.gh_checking = false;
-            return;
-        }
-    }
+// Newest GitHub release of the selected channel, straight over Wi-Fi (never the BLE proxy: works without Companion).
+// Only the "tag_name" values of the release list are read; a list cut off at the buffer end loses old releases only.
+static void sw_github_check(uint8_t ch) {
+    if (!sw_wifi_up()) return;
     matos_wifi_touch_demand();
-    snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Checking GitHub");
+    sw_status("Checking GitHub");
 
-    gh_buf_t b = {.buf = heap_caps_calloc(1, GH_MANIFEST_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), .cap = GH_MANIFEST_CAP};
+    gh_buf_t b = {.buf = heap_caps_calloc(1, GH_RELEASES_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT), .cap = GH_RELEASES_CAP};
     if (!b.buf) {
-        snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Low memory");
-        s_net.gh_checking = false;
+        sw_status("Low memory");
         return;
     }
-    // Directly over Wi-Fi (never the BLE proxy): this path must work without any Companion
     esp_http_client_config_t hc = {
-        .url = GH_MANIFEST_URL,
+        .url = GH_RELEASES_URL,
         .timeout_ms = 15000,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size_tx = GH_HTTP_TX_BUF,
@@ -1264,101 +1230,124 @@ static void gh_check_run(void) {
     int status = -1;
     esp_http_client_handle_t c = esp_http_client_init(&hc);
     if (c) {
+        esp_http_client_set_header(c, "Accept", "application/vnd.github+json");
+        esp_http_client_set_header(c, "User-Agent", "MatOS");
         esp_err_t err = esp_http_client_perform(c);
         status = (err == ESP_OK) ? esp_http_client_get_status_code(c) : -1;
-        if (err != ESP_OK) ESP_LOGW(TAG, "GitHub manifest fetch failed: %s", esp_err_to_name(err));
+        if (err != ESP_OK) ESP_LOGW(TAG, "GitHub release list failed: %s", esp_err_to_name(err));
         esp_http_client_cleanup(c);
     }
     matos_wifi_touch_demand();
-    ESP_LOGI(TAG, "GitHub manifest %s -> %d (%d B)", GH_MANIFEST_URL, status, b.len);
+    ESP_LOGI(TAG, "GitHub releases -> %d (%d B)", status, b.len);
 
     if (status == 200) {
-        cJSON *root = cJSON_Parse(b.buf);
-        cJSON *j_ver = root ? cJSON_GetObjectItem(root, "version") : NULL;
-        cJSON *j_ota = root ? cJSON_GetObjectItem(root, "ota") : NULL;
-        cJSON *j_url = j_ota ? cJSON_GetObjectItem(j_ota, "url") : NULL;
-        if (j_ver && cJSON_IsString(j_ver) && j_url && cJSON_IsString(j_url) &&
-            strncmp(j_url->valuestring, "https://", 8) == 0 && strlen(j_url->valuestring) < sizeof(s_gh_ota_url)) {
-            snprintf(s_net.gh_latest_ver, sizeof(s_net.gh_latest_ver), "%s", j_ver->valuestring);
-            snprintf(s_gh_ota_url, sizeof(s_gh_ota_url), "%s", j_url->valuestring);
-            s_net.gh_update_avail = semver_cmp(j_ver->valuestring, s_gh_cur_ver) > 0;
-            s_net.gh_checked = true;
-            snprintf(s_net.gh_status, sizeof(s_net.gh_status), "%s", s_net.gh_update_avail ? "Update ready" : "Up to date");
-            ESP_LOGI(TAG, "GitHub latest v%s, running v%s -> %s", s_net.gh_latest_ver, s_gh_cur_ver,
-                     s_net.gh_update_avail ? "update available" : "up to date");
-        } else {
-            snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Bad manifest");
+        char best[24] = "";
+        for (const char *p = strstr(b.buf, "\"tag_name\""); p; p = strstr(p + 1, "\"tag_name\"")) {
+            const char *q = p + strlen("\"tag_name\"");
+            while (*q == ' ' || *q == ':') q++;
+            if (*q != '"') continue;
+            q++;
+            size_t n = strcspn(q, "\"");
+            if (n == 0 || n >= sizeof(best)) continue;
+            char tag[24];
+            memcpy(tag, q, n);
+            tag[n] = '\0';
+            if (release_channel_of(tag) > ch) continue;
+            if (!best[0] || semver_cmp(tag, best) > 0) snprintf(best, sizeof(best), "%s", tag);
         }
-        if (root) cJSON_Delete(root);
-    } else if (status == 404) {
-        snprintf(s_net.gh_status, sizeof(s_net.gh_status), "No release found");
+        if (best[0]) {
+            snprintf(s_net.sw_latest_ver, sizeof(s_net.sw_latest_ver), "%s", best + ((best[0] == 'v' || best[0] == 'V') ? 1 : 0));
+            snprintf(s_sw_ota_url, sizeof(s_sw_ota_url), GH_OTA_URL_FMT, best);
+            s_net.sw_update_avail = sw_needs_change(best, s_sw_cur_ver, ch);
+            s_net.sw_checked = true;
+            sw_status(s_net.sw_update_avail ? "Update ready" : "Up to date");
+            ESP_LOGI(TAG, "GitHub %s: latest %s, running v%s -> %s", matos_update_channel_name(ch), best, s_sw_cur_ver,
+                     s_net.sw_update_avail ? "update available" : "up to date");
+        } else {
+            sw_status("No release found");
+        }
+    } else if (status == 403 || status == 429) {
+        sw_status("GitHub busy, retry");
     } else {
-        snprintf(s_net.gh_status, sizeof(s_net.gh_status), "GitHub error %d", status);
+        char msg[24];
+        snprintf(msg, sizeof(msg), "GitHub error %d", status);
+        sw_status(msg);
     }
     free(b.buf);
-    s_net.gh_checking = false;
 }
 
-// Persistent worker (Studio check + GitHub check) with its stack in PSRAM and its TCB in .bss: internal RAM is nearly
-// exhausted (largest free internal block was ~1.6 KB), so a normal xTaskCreate() of this task fails. It never writes flash.
-#define OTA_CHECK_STACK_BYTES 8192
-#define OTA_CHK_STUDIO (1u << 0)
-#define OTA_CHK_GITHUB (1u << 1)
-static StaticTask_t s_ota_chk_tcb;
-static TaskHandle_t s_ota_chk_handle = NULL;
+static void sw_check_run(void) {
+    matos_config_t *cfg = heap_caps_calloc(1, sizeof(matos_config_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!cfg) {
+        sw_status("Low memory");
+        s_net.sw_checking = false;
+        return;
+    }
+    matos_config_get(cfg);
+    uint16_t port = cfg->companion_port ? cfg->companion_port : 8765;
 
-static void ota_check_worker(void *arg) {
+    if (matos_ble_proxy_ready() && sw_companion_check(cfg, NULL, port)) {
+        // A Companion on Bluetooth: no Wi-Fi needed at all
+        s_net.sw_source = MATOS_SW_COMPANION_BLE;
+    } else if (strlen(cfg->companion_host) > 0 && strlen(cfg->pair_token) > 0) {
+        // Paired with a Studio (local development): use it when it answers on this LAN, else GitHub
+        if (sw_wifi_up()) {
+            char dhost[16];
+            uint16_t dport = 0;
+            if (studio_discovered(dhost, sizeof(dhost), &dport, 3000) &&
+                sw_companion_check(cfg, dhost, dport ? dport : port)) {
+                s_net.sw_source = MATOS_SW_STUDIO_LAN;
+            } else {
+                s_net.sw_source = MATOS_SW_GITHUB;
+                sw_github_check(cfg->update_channel);
+            }
+        }
+    } else {
+        s_net.sw_source = MATOS_SW_GITHUB;
+        sw_github_check(cfg->update_channel);
+    }
+    free(cfg);
+    s_net.sw_checking = false;
+}
+
+// Persistent worker for the check with its stack in PSRAM and its TCB in .bss: internal RAM is nearly exhausted
+// (largest free internal block was ~1.6 KB), so a normal xTaskCreate() of this task fails. It never writes flash.
+#define SW_CHECK_STACK_BYTES 8192
+static StaticTask_t s_sw_chk_tcb;
+static TaskHandle_t s_sw_chk_handle = NULL;
+
+static void sw_check_worker(void *arg) {
     (void)arg;
     for (;;) {
-        uint32_t bits = 0;
-        xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
-        if (bits & OTA_CHK_STUDIO) ota_check_run();
-        if (bits & OTA_CHK_GITHUB) gh_check_run();
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        sw_check_run();
     }
 }
 
-static bool ota_check_worker_notify(uint32_t bit) {
-    if (!s_ota_chk_handle) {
-        s_ota_chk_handle = matos_task_start_psram(ota_check_worker, "matos_ota_chk", OTA_CHECK_STACK_BYTES, NULL, 4,
-                                                  &s_ota_chk_tcb);
-    }
-    if (!s_ota_chk_handle) {
-        ESP_LOGE(TAG, "OTA check worker creation failed (internal largest block %u)",
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-        return false;
-    }
-    xTaskNotify(s_ota_chk_handle, bit, eSetBits);
-    return true;
-}
-
-void matos_ota_check(const char *current_version) {
-    if (s_net.ota_running || s_net.ota_checking) return;
-    if (current_version) {
-        strncpy(s_ota_check_cur_ver, current_version, sizeof(s_ota_check_cur_ver) - 1);
-        s_ota_check_cur_ver[sizeof(s_ota_check_cur_ver) - 1] = '\0';
-    }
+void matos_sw_check(const char *current_version) {
+    if (s_net.ota_running || s_net.sw_checking) return;
+    snprintf(s_sw_cur_ver, sizeof(s_sw_cur_ver), "%s", current_version ? current_version : "0.0.0");
     // Show feedback immediately (before the task is scheduled) and surface task-creation failures
-    s_net.ota_checking = true;
-    s_net.ota_checked = false;
-    s_net.ota_update_avail = false;
-    snprintf(s_net.ota_status, sizeof(s_net.ota_status), "Checking Studio...");
-    if (!ota_check_worker_notify(OTA_CHK_STUDIO)) {
-        s_net.ota_checking = false;
-        snprintf(s_net.ota_status, sizeof(s_net.ota_status), "Low memory - retry");
+    s_net.sw_checking = true;
+    s_net.sw_checked = false;
+    s_net.sw_update_avail = false;
+    s_net.sw_config_changed = false;
+    s_net.sw_source = MATOS_SW_NONE;
+    s_net.sw_latest_ver[0] = '\0';
+    s_sw_ota_url[0] = '\0';
+    sw_status("Checking...");
+    if (!s_sw_chk_handle) {
+        s_sw_chk_handle = matos_task_start_psram(sw_check_worker, "matos_sw_chk", SW_CHECK_STACK_BYTES, NULL, 4,
+                                                 &s_sw_chk_tcb);
     }
-}
-
-void matos_ota_github_check(const char *current_version) {
-    if (s_net.ota_running || s_net.gh_checking) return;
-    snprintf(s_gh_cur_ver, sizeof(s_gh_cur_ver), "%s", current_version ? current_version : "0.0.0");
-    s_net.gh_checking = true;
-    s_net.gh_checked = false;
-    s_net.gh_update_avail = false;
-    snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Checking GitHub");
-    if (!ota_check_worker_notify(OTA_CHK_GITHUB)) {
-        s_net.gh_checking = false;
-        snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Low memory");
+    if (!s_sw_chk_handle) {
+        ESP_LOGE(TAG, "Software Update worker creation failed (internal largest block %u)",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        s_net.sw_checking = false;
+        sw_status("Low memory - retry");
+        return;
     }
+    xTaskNotifyGive(s_sw_chk_handle);
 }
 
 void matos_ota_set_progress(matos_ota_mode_t mode, const char *status, const char *detail, int progress_pct) {
@@ -1483,8 +1472,13 @@ static void ota_run(void) {
     bool try_ble_fallback = false;
     const char *fallback_reason = "";
 
-    // Phase 1: Try fast Wi-Fi OTA first whenever Wi-Fi credentials & an OTA URL exist
-    if (s_wifi_count == 0 || (!direct && strlen(stored_url) < 8)) {
+    // Phase 1: Try fast Wi-Fi OTA first whenever Wi-Fi credentials & an OTA URL exist. With a Companion on Bluetooth
+    // and Wi-Fi not already up, use Bluetooth at once: searching for a Wi-Fi that may not be in range only stalls.
+    if (ble_avail && !s_net.connected) {
+        try_ble_fallback = true;
+        fallback_reason = "Bluetooth link";
+        ESP_LOGI(TAG, "OTA: Companion on Bluetooth, Wi-Fi down -> BLE OTA");
+    } else if (s_wifi_count == 0 || (!direct && strlen(stored_url) < 8)) {
         if (ble_avail) {
             try_ble_fallback = true;
             fallback_reason = (s_wifi_count == 0) ? "No Wi-Fi saved" : "No LAN OTA URL";
@@ -1492,11 +1486,9 @@ static void ota_run(void) {
         } else {
             matos_ota_set_progress(OTA_MODE_WIFI, "Set Wi-Fi first!", "No Wi-Fi saved", -1);
             ESP_LOGW(TAG, "OTA aborted: no Wi-Fi credentials configured");
-            if (direct) {
-                snprintf(s_net.gh_status, sizeof(s_net.gh_status), "Set Wi-Fi first!");
-                s_net.gh_checked = false;
-                s_net.gh_update_avail = false;
-            }
+            snprintf(s_net.sw_status, sizeof(s_net.sw_status), "Set Wi-Fi first!");
+            s_net.sw_checked = false;
+            s_net.sw_update_avail = false;
             s_net.ota_running = false;
             return;
         }
@@ -1690,12 +1682,10 @@ static void ota_run(void) {
         }
     }
 
-    if (direct) {
-        // The GitHub screen shows gh_* state: surface why the install failed there
-        snprintf(s_net.gh_status, sizeof(s_net.gh_status), "%.31s", s_net.ota_status);
-        s_net.gh_checked = false;
-        s_net.gh_update_avail = false;
-    }
+    // The Software Update screen shows sw_* state: surface why the install failed there
+    snprintf(s_net.sw_status, sizeof(s_net.sw_status), "%.31s", s_net.ota_status);
+    s_net.sw_checked = false;
+    s_net.sw_update_avail = false;
 
     // Restore Wi-Fi radio state on failure
     if (wifi_was_disabled) {
@@ -1739,7 +1729,7 @@ static void ota_start_worker(void) {
 }
 
 void matos_ota_trigger(void) {
-    if (s_net.ota_running || s_net.ota_checking) return;
+    if (s_net.ota_running || s_net.sw_checking) return;
     matos_config_t cfg;
     matos_config_get(&cfg);
     if (strlen(cfg.ota_url) < 8 && !matos_ble_is_connected()) {
@@ -1762,7 +1752,23 @@ bool matos_ota_trigger_url(const char *url, bool ble_fallback) {
     return true;
 }
 
-void matos_ota_github_install(void) {
-    if (!s_net.gh_update_avail || s_net.gh_checking || !s_gh_ota_url[0]) return;
-    matos_ota_trigger_url(s_gh_ota_url, false);
+void matos_sw_install(void) {
+    if (s_net.ota_running || s_net.sw_checking || !s_net.sw_checked || !s_net.sw_update_avail) return;
+    switch (s_net.sw_source) {
+        case MATOS_SW_COMPANION_BLE:
+            // Wi-Fi already up and an https image known: download it directly (Bluetooth if that fails).
+            // Otherwise ota_run() lets the Companion send the image over Bluetooth right away.
+            if (s_sw_ota_url[0] && s_net.connected) {
+                matos_ota_trigger_url(s_sw_ota_url, true);
+            } else {
+                ota_start_worker();
+            }
+            break;
+        case MATOS_SW_STUDIO_LAN:
+            matos_ota_trigger();
+            break;
+        default:
+            if (s_sw_ota_url[0]) matos_ota_trigger_url(s_sw_ota_url, false);
+            break;
+    }
 }

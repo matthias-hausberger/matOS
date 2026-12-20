@@ -20,20 +20,21 @@ typedef struct {
     matos_ota_mode_t ota_mode;
     int ota_progress_pct; // -1 = indeterminate, 0..100 = live percentage
     bool ota_running;
-    bool ota_checking;
-    bool ota_checked;
-    bool ota_update_avail;
-    bool ota_version_changed;
-    bool ota_config_changed;
-    bool ota_build_needed;
-    char ota_latest_ver[16];
-    char ota_summary[32];
-    bool gh_checking;      // GitHub release check running
-    bool gh_checked;       // last GitHub check succeeded (gh_update_avail / gh_latest_ver are valid)
-    bool gh_update_avail;
-    char gh_latest_ver[24];
-    char gh_status[32];
+    bool sw_checking;       // Software Update check running
+    bool sw_checked;        // last check succeeded (sw_update_avail / sw_latest_ver / sw_source are valid)
+    bool sw_update_avail;
+    bool sw_config_changed; // Studio (local development): same version, but settings or the build changed
+    uint8_t sw_source;      // matos_sw_source_t that answered the last check
+    char sw_latest_ver[24];
+    char sw_status[32];
 } matos_net_state_t;
+
+typedef enum {
+    MATOS_SW_NONE = 0,
+    MATOS_SW_COMPANION_BLE = 1, // Companion over Bluetooth (web app or local Studio)
+    MATOS_SW_STUDIO_LAN = 2,    // Studio on this Wi-Fi (local development)
+    MATOS_SW_GITHUB = 3,        // GitHub releases over Wi-Fi, no Companion involved
+} matos_sw_source_t;
 
 typedef struct {
     bool paired;
@@ -60,13 +61,14 @@ void matos_wifi_set_sim_network(const char *ssid, const char *password);
 void matos_wifi_set_user_enabled(bool on_demand); // Master Wi-Fi radio switch: ON-DEMAND vs completely OFF
 void matos_wifi_get_state(matos_net_state_t *out);
 bool matos_studio_wifi_reachable(void); // True iff Studio Wi-Fi is enabled AND Studio replied on this LAN recently!
-void matos_ota_check(const char *current_version);
+// Software Update: checks the stick's update channel via the connected Companion (Bluetooth, then Studio on the LAN)
+// or GitHub releases over Wi-Fi; install uses the same route.
+void matos_sw_check(const char *current_version);
+void matos_sw_install(void);
 void matos_ota_trigger(void);
 // One-shot https:// OTA (web Companion / GitHub release): the URL is used for this run only, never stored.
 // ble_fallback: switch to BLE OTA when the Wi-Fi download is impossible and a BLE client is connected.
 bool matos_ota_trigger_url(const char *url, bool ble_fallback);
-void matos_ota_github_check(const char *current_version); // Fetch the latest stable manifest.json from GitHub releases
-void matos_ota_github_install(void);                      // Install the release found by the last GitHub check
 void matos_ota_set_progress(matos_ota_mode_t mode, const char *status, const char *detail, int progress_pct);
 
 // Zero-Config Studio Pairing over Wi-Fi / BLE / USB-C (strict 4-digit PIN verified on stick!)

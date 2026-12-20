@@ -18,15 +18,25 @@ import {
 import { serialSupported } from "../companion/env";
 import { useSerialLines } from "../companion/hooks";
 import type { CompanionController, UpdateResult } from "../companion/useCompanion";
+import { isRemoteChannel, needsChange } from "../companion/releases";
 import { compareSemver, normVer } from "../companion/version";
-import { DiscoveredDevice, MatosStatus } from "../types";
+import { DiscoveredDevice, MatosStatus, ReleaseChannel } from "../types";
 
 export interface DeploySectionProps {
   c: CompanionController;
   selectedDevice: DiscoveredDevice;
   embedded?: boolean;
   defaultOpen?: boolean;
+  /** Switches the update channel (saved on the stick too, when it is connected). */
+  onChannelChange?: (ch: ReleaseChannel) => Promise<void>;
 }
+
+const CHANNELS: { id: ReleaseChannel; label: string; desc: string }[] = [
+  { id: "stable", label: "Stable", desc: "Releases only" },
+  { id: "beta", label: "Beta", desc: "Also beta and release candidates" },
+  { id: "alpha", label: "Alpha", desc: "Every build, including alpha" },
+];
+const LOCAL_CHANNEL = { id: "local" as ReleaseChannel, label: "Local", desc: "Build from this repo (local development)" };
 
 export function getFirmwareSummary(
   selectedDevice: DiscoveredDevice | null,
@@ -47,7 +57,15 @@ export function getFirmwareSummary(
       : matos?.latest_release_version || matos?.built_version
   );
   const hasFirmware = Boolean(deviceVersion);
-  const isVersionDiff = Boolean(latestVersion && deviceVersion && compareSemver(deviceVersion, latestVersion) < 0);
+  const channel = matos?.release_channel;
+  // Remote channels: also offer the channel's build when the stick runs a less stable one (e.g. beta -> stable)
+  const isVersionDiff = Boolean(
+    latestVersion &&
+      deviceVersion &&
+      (isRemoteChannel(channel) && !useLocal
+        ? needsChange(latestVersion, deviceVersion, channel)
+        : compareSemver(deviceVersion, latestVersion) < 0)
+  );
   const isLocalRebuild = Boolean(useLocal && matos?.source_dirty && !isVersionDiff);
   return {
     deviceVersion,
@@ -77,7 +95,13 @@ export function describeUpdate(res: UpdateResult): string {
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-export const DeploySection: React.FC<DeploySectionProps> = ({ c, selectedDevice, embedded = false, defaultOpen = false }) => {
+export const DeploySection: React.FC<DeploySectionProps> = ({
+  c,
+  selectedDevice,
+  embedded = false,
+  defaultOpen = false,
+  onChannelChange,
+}) => {
   const { matos } = c;
   const isEmulator = selectedDevice.kind === "emulator";
   const summary = getFirmwareSummary(selectedDevice, matos);
@@ -98,6 +122,33 @@ export const DeploySection: React.FC<DeploySectionProps> = ({ c, selectedDevice,
   const [updating, setUpdating] = useState(false);
   const [otaResult, setOtaResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [forgetting, setForgetting] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [channelError, setChannelError] = useState<string | null>(null);
+  const channels = c.isWeb || !matos?.idf_installed ? CHANNELS : [LOCAL_CHANNEL, ...CHANNELS];
+  const currentChannel = summary.channelLabel as ReleaseChannel;
+
+  const checkUpdates = async () => {
+    setChecking(true);
+    try {
+      await c.checkForUpdates();
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const switchChannel = async (ch: ReleaseChannel) => {
+    if (ch === currentChannel || switching) return;
+    setSwitching(true);
+    setChannelError(null);
+    try {
+      await (onChannelChange ? onChannelChange(ch) : c.setChannel(ch));
+      await c.checkForUpdates();
+    } catch (e) {
+      setChannelError(errText(e));
+    } finally {
+      setSwitching(false);
+    }
+  };
 
   useEffect(() => {
     if (prevDevIdRef.current !== selectedDevice.id) {
@@ -235,20 +286,13 @@ export const DeploySection: React.FC<DeploySectionProps> = ({ c, selectedDevice,
             <div className="flex items-center gap-2 shrink-0 flex-wrap">
               <button
                 type="button"
-                disabled={checking}
-                onClick={async () => {
-                  setChecking(true);
-                  try {
-                    await c.checkForUpdates();
-                  } finally {
-                    setChecking(false);
-                  }
-                }}
-                title="Look for the newest MatOS release"
+                disabled={checking || switching}
+                onClick={checkUpdates}
+                title={`Look for the newest MatOS release in the ${currentChannel} channel`}
                 className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-[11px] font-semibold bg-surface hover:bg-surface-2 text-fg-secondary border border-border disabled:opacity-40 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${checking ? "animate-spin" : ""}`} />
-                Check
+                Check for Updates
               </button>
               {c.isWeb && c.latestRelease && (
                 <a
@@ -278,10 +322,46 @@ export const DeploySection: React.FC<DeploySectionProps> = ({ c, selectedDevice,
             </div>
           </div>
 
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-fg-secondary">Update channel</div>
+            <div className={`grid gap-1.5 ${channels.length === 4 ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3"}`}>
+              {channels.map((ch) => {
+                const active = currentChannel === ch.id;
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    disabled={switching}
+                    onClick={() => switchChannel(ch.id)}
+                    className={`text-left rounded-xl px-3 py-2 border transition-colors cursor-pointer disabled:opacity-60 ${
+                      active ? "bg-sky-500/10 border-sky-500/45" : "bg-surface border-border hover:bg-surface-2"
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-fg flex items-center gap-1.5">
+                      {ch.label}
+                      {active && switching && <Loader2 className="w-3 h-3 animate-spin text-sky-500" />}
+                    </div>
+                    <div className="text-[10px] text-fg-muted leading-snug">{ch.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-fg-muted leading-snug">
+              {currentChannel === "local"
+                ? "Local builds are served by this computer only; the stick's own setting stays unchanged."
+                : "Saved on the stick while it is connected, so its Software Update uses the same channel even without a Companion."}
+            </p>
+            {channelError && (
+              <div className="rounded-xl px-3.5 py-2 text-xs border bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/30">
+                {channelError}
+              </div>
+            )}
+          </div>
+
           {path === "ble" && (
             <div className="rounded-xl px-3.5 py-2 text-xs bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/30">
-              The stick first tries to download the update itself over Wi-Fi and falls back to Bluetooth (~1–2 min) if
-              that fails. Keep this tab open until it is done.
+              If the stick is already on Wi-Fi it downloads the update itself; otherwise this tab sends it over
+              Bluetooth (~1–2 min). Keep this tab open until it is done.
             </div>
           )}
 
@@ -305,8 +385,8 @@ export const DeploySection: React.FC<DeploySectionProps> = ({ c, selectedDevice,
           )}
 
           <p className="text-[11px] text-fg-muted leading-snug">
-            Without a computer: on the stick open <strong className="text-fg-secondary">Settings → Studio → GitHub Update</strong>{" "}
-            to install the latest release straight over Wi-Fi.
+            On the stick: <strong className="text-fg-secondary">Settings → Studio → Software Update</strong>. It goes
+            through this Companion when connected over Bluetooth, and straight to GitHub over Wi-Fi otherwise.
           </p>
 
           <div className="space-y-1.5">

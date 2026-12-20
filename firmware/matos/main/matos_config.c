@@ -5,6 +5,7 @@
 #include "cJSON.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_http_server.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -145,6 +146,7 @@ void matos_config_init(void) {
     s_cfg.matty_time = 0;
     s_cfg.matty_weather = 0;
     s_cfg.matty_events = 1;
+    s_cfg.update_channel = MATOS_CH_STABLE;
     s_cfg.display_off_bat_s = 60;
     s_cfg.auto_off_bat_s = 300;
     s_cfg.display_off_usb_s = 300;
@@ -217,6 +219,7 @@ void matos_config_init(void) {
         if (nvs_get_u8(h, "my_time", &pv) == ESP_OK && pv <= 4) s_cfg.matty_time = pv;
         if (nvs_get_u8(h, "my_wx", &pv) == ESP_OK && pv <= 6) s_cfg.matty_weather = pv;
         if (nvs_get_u8(h, "my_ev", &pv) == ESP_OK && pv <= 2) s_cfg.matty_events = pv;
+        if (nvs_get_u8(h, "upd_ch", &pv) == ESP_OK && pv <= MATOS_CH_ALPHA) s_cfg.update_channel = pv;
         uint16_t u16v = 0;
         if (nvs_get_u16(h, "dsp_bat", &u16v) == ESP_OK) {
             s_cfg.display_off_bat_s = u16v > 14400 ? 14400 : u16v;
@@ -571,6 +574,7 @@ static esp_err_t config_save_impl(const matos_config_t *cfg) {
     nvs_set_u8(h, "my_time", snap->matty_time);
     nvs_set_u8(h, "my_wx", snap->matty_weather);
     nvs_set_u8(h, "my_ev", snap->matty_events);
+    nvs_set_u8(h, "upd_ch", snap->update_channel);
     nvs_set_u16(h, "dsp_bat", snap->display_off_bat_s);
     nvs_set_u16(h, "off_bat", snap->auto_off_bat_s);
     nvs_set_u16(h, "dsp_usb", snap->display_off_usb_s);
@@ -673,6 +677,7 @@ static char *build_config_json(bool include_secrets) {
     cJSON_AddNumberToObject(root, "matty_time", snap->matty_time);
     cJSON_AddNumberToObject(root, "matty_weather", snap->matty_weather);
     cJSON_AddNumberToObject(root, "matty_events", snap->matty_events);
+    cJSON_AddStringToObject(root, "update_channel", matos_update_channel_name(snap->update_channel));
     cJSON_AddNumberToObject(root, "display_off_bat_s", snap->display_off_bat_s);
     cJSON_AddNumberToObject(root, "auto_off_bat_s", snap->auto_off_bat_s);
     cJSON_AddNumberToObject(root, "display_off_usb_s", snap->display_off_usb_s);
@@ -726,6 +731,34 @@ bool matos_config_pair_token_ok(const char *token) {
     bool ok = strlen(s_cfg.pair_token) > 0 && strcmp(token, s_cfg.pair_token) == 0;
     if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
     return ok;
+}
+
+const char *matos_update_channel_name(uint8_t ch) {
+    return ch == MATOS_CH_ALPHA ? "alpha" : ch == MATOS_CH_BETA ? "beta" : "stable";
+}
+
+uint8_t matos_config_get_update_channel(void) {
+    if (s_cfg_mu) xSemaphoreTake(s_cfg_mu, portMAX_DELAY);
+    uint8_t ch = s_cfg.update_channel;
+    if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
+    return ch;
+}
+
+void matos_config_set_update_channel(uint8_t ch) {
+    if (ch > MATOS_CH_ALPHA) return;
+    matos_config_t *c = heap_caps_calloc(1, sizeof(matos_config_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!c) return;
+    matos_config_get(c);
+    c->update_channel = ch;
+    matos_config_save(c);
+    free(c);
+}
+
+bool matos_config_is_paired(void) {
+    if (s_cfg_mu) xSemaphoreTake(s_cfg_mu, portMAX_DELAY);
+    bool paired = s_cfg.pair_token[0] != '\0';
+    if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
+    return paired;
 }
 
 static esp_err_t handle_get_config(httpd_req_t *req) {
@@ -964,6 +997,11 @@ bool matos_config_apply_json(const char *json_str, bool trusted_local) {
         updated->matty_weather = (uint8_t)item->valueint;
     if ((item = cJSON_GetObjectItem(root, "matty_events")) && cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= 2)
         updated->matty_events = (uint8_t)item->valueint;
+    if ((item = cJSON_GetObjectItem(root, "update_channel")) && cJSON_IsString(item)) {
+        if (strcmp(item->valuestring, "stable") == 0) updated->update_channel = MATOS_CH_STABLE;
+        else if (strcmp(item->valuestring, "beta") == 0) updated->update_channel = MATOS_CH_BETA;
+        else if (strcmp(item->valuestring, "alpha") == 0) updated->update_channel = MATOS_CH_ALPHA;
+    }
     if ((item = cJSON_GetObjectItem(root, "pomodoro_auto")) && cJSON_IsBool(item)) updated->pomo_auto = cJSON_IsTrue(item);
     if ((item = cJSON_GetObjectItem(root, "pomodoro_sound"))) {
         if (cJSON_IsBool(item)) updated->pomo_sound = cJSON_IsTrue(item) ? 2 : 0;

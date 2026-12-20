@@ -26,14 +26,14 @@
 #include "matos_weather.h"
 #include "matos_wifi_ota.h"
 
-#define MATOS_VERSION "0.11.0"
+#define MATOS_VERSION "0.11.2"
 
 static const char *TAG = "MatOS";
 
 // --- Multi-Layer Navigation Hierarchy ---
 // Layer 1: SCREEN_HOME (Horizontal Sliding Card Carousel)
 // Layer 2: SCREEN_CLOCKIFY | SCREEN_WEATHER | SCREEN_MIC_PTT | SCREEN_IMU | SCREEN_RULER | SCREEN_GAMES | SCREEN_SETTINGS
-// Layer 3 (inside Settings): SCREEN_SET_STUDIO -> (SCREEN_SET_PAIR | SCREEN_SET_WIFI_OTA | SCREEN_SET_GITHUB_OTA), SCREEN_SET_RADIOS, SCREEN_SET_POWER, SCREEN_SET_SYSTEM
+// Layer 3 (inside Settings): SCREEN_SET_STUDIO -> (SCREEN_SET_PAIR | SCREEN_SET_SW_UPDATE -> SCREEN_SET_UPDATE_CHANNEL), SCREEN_SET_RADIOS, SCREEN_SET_POWER, SCREEN_SET_SYSTEM
 typedef enum {
     SCREEN_HOME = 0,
     SCREEN_CLOCKIFY,
@@ -48,7 +48,7 @@ typedef enum {
     SCREEN_SET_STUDIO,
     SCREEN_SET_RADIOS,
     SCREEN_SET_PAIR,
-    SCREEN_SET_WIFI_OTA,
+    SCREEN_SET_SW_UPDATE,
     SCREEN_SET_POWER,
     SCREEN_SET_SYSTEM,
     SCREEN_POWEROFF_COUNTDOWN,
@@ -58,12 +58,12 @@ typedef enum {
     SCREEN_SET_AUTOOFF,
     SCREEN_POMODORO, // appended last so persisted screen ids stay valid
     SCREEN_MATTY,
-    SCREEN_SET_GITHUB_OTA,
+    SCREEN_SET_UPDATE_CHANNEL,
 } screen_t;
 
 #define HOME_APP_COUNT    9
 #define SETTINGS_COUNT    6
-#define STUDIO_MENU_COUNT 3
+#define STUDIO_MENU_COUNT 2
 #define RADIO_MENU_COUNT  2
 #define DISPLAY_MENU_COUNT 4
 #define AUTOOFF_MENU_COUNT 2
@@ -642,6 +642,10 @@ static void render_settings_menu(int set_sel, const bsp_buttons_t *btn,
 
 // --- Layer 3a (Settings -> Studio): Studio Link Controls + Pairing + OTA ---
 
+static const char *channel_label(uint8_t ch) {
+    return ch == MATOS_CH_ALPHA ? "Alpha" : ch == MATOS_CH_BETA ? "Beta" : "Stable";
+}
+
 static void render_settings_studio(int studio_sel, const bsp_buttons_t *btn,
                                    const bsp_power_data_t *pwr, const matos_net_state_t *net,
                                    const matos_mic_state_t *mic, const matos_pair_state_t *pair) {
@@ -678,20 +682,18 @@ static void render_settings_studio(int studio_sel, const bsp_buttons_t *btn,
     gfx_draw_round_rect(8, 26, BSP_LCD_W - 16, 20, 6, link_col);
     gfx_text_centered(32, link_lbl, link_col, 1);
 
-    const char *names[STUDIO_MENU_COUNT] = {"Pairing", "Studio Update", "GitHub Update"};
+    const char *names[STUDIO_MENU_COUNT] = {"Pairing", "Software Update"};
     char subs[STUDIO_MENU_COUNT][24];
     snprintf(subs[0], sizeof(subs[0]), "%.15s", pair->paired ? (strlen(pair->studio_name) ? pair->studio_name : "Paired") : "Not paired");
-    snprintf(subs[1], sizeof(subs[1]), "v%s", MATOS_VERSION);
-    if (net->gh_checked && net->gh_update_avail) {
-        snprintf(subs[2], sizeof(subs[2]), "New: v%.10s", net->gh_latest_ver);
+    if (net->sw_checked && net->sw_update_avail) {
+        snprintf(subs[1], sizeof(subs[1]), "New: v%.12s", net->sw_latest_ver);
     } else {
-        snprintf(subs[2], sizeof(subs[2]), "%s", net->gh_checked ? "Up to date" : "Latest release");
+        snprintf(subs[1], sizeof(subs[1]), "v%.10s %s", MATOS_VERSION, channel_label(matos_config_get_update_channel()));
     }
 
     uint16_t cols[STUDIO_MENU_COUNT] = {
         pair->paired ? COL_GREEN : COL_ORANGE,
-        COL_VIOLET,
-        net->gh_update_avail ? COL_GREEN : COL_SKY,
+        net->sw_update_avail ? COL_GREEN : COL_VIOLET,
     };
 
     for (int i = 0; i < STUDIO_MENU_COUNT; i++) {
@@ -961,13 +963,15 @@ static void render_settings_power(const bsp_buttons_t *btn, const bsp_power_data
 
 // --- Layer 3 (Settings): Wi-Fi & 2-Step OTA (Check -> Confirm -> Install) from Studio or from GitHub releases ---
 
-static void render_ota(const bsp_buttons_t *btn, const bsp_power_data_t *pwr,
-                       const matos_net_state_t *net, const matos_mic_state_t *mic, bool github) {
+static void render_sw_update(const bsp_buttons_t *btn, const bsp_power_data_t *pwr,
+                             const matos_net_state_t *net, const matos_mic_state_t *mic) {
     gfx_clear(COL_BG);
-    draw_status_bar(github ? "GITHUB OTA" : "STUDIO OTA", pwr, net, mic);
+    draw_status_bar("SOFTWARE UPDATE", pwr, net, mic);
 
+    // Route card: a Companion on Bluetooth answers without Wi-Fi; otherwise Studio on the LAN or GitHub over Wi-Fi
+    bool companion_ble = matos_ble_proxy_ready();
     gfx_fill_round_rect(8, 28, BSP_LCD_W - 16, 68, 10, COL_CARD);
-    uint16_t top_border = (net->ota_running && net->ota_mode == OTA_MODE_BLE)
+    uint16_t top_border = (companion_ble || (net->ota_running && net->ota_mode == OTA_MODE_BLE))
                               ? COL_SKY
                               : (net->connected ? COL_GREEN : COL_BORDER);
     gfx_draw_round_rect(8, 28, BSP_LCD_W - 16, 68, 10, top_border);
@@ -976,31 +980,36 @@ static void render_ota(const bsp_buttons_t *btn, const bsp_power_data_t *pwr,
         gfx_text(15, 51, mic->ble_connected ? "BLE CONNECTED" : "BLE OFFLINE",
                  mic->ble_connected ? COL_SKY : COL_RED, 1);
         gfx_text(15, 66, "Wi-Fi paused", COL_MUTED, 1);
+    } else if (companion_ble && !net->connected) {
+        gfx_text(15, 36, "VIA COMPANION", COL_TEXT, 1);
+        gfx_text(15, 51, "BLUETOOTH LINK", COL_SKY, 1);
+        gfx_text(15, 66, "No Wi-Fi needed", COL_MUTED, 1);
     } else {
         char sbuf[19];
         snprintf(sbuf, sizeof(sbuf), "%.17s", strlen(net->ssid) ? net->ssid : "No Wi-Fi");
         gfx_text(15, 36, sbuf, COL_TEXT, 1);
         gfx_text(15, 51, net->connected ? "WIFI CONNECTED" : (net->connecting ? "SEARCHING WIFI" : "WIFI OFFLINE"),
                  net->connected ? COL_GREEN : (net->connecting ? COL_ORANGE : COL_RED), 1);
-        gfx_text(15, 66, net->connected ? net->ip : (mic->ble_connected ? "BLE Link Ready" : net->ip),
-                 net->connected ? COL_SKY : (mic->ble_connected ? COL_SKY : COL_MUTED), 1);
+        gfx_text(15, 66, net->connected ? net->ip : (companion_ble ? "BLE Link Ready" : net->ip),
+                 net->connected ? COL_SKY : (companion_ble ? COL_SKY : COL_MUTED), 1);
     }
 
-    const esp_partition_t *running = esp_ota_get_running_partition();
     char part[32];
-    snprintf(part, sizeof(part), "v%s (%.12s)", MATOS_VERSION, running ? running->label : "?");
+    snprintf(part, sizeof(part), "v%.14s %s", MATOS_VERSION, channel_label(matos_config_get_update_channel()));
     gfx_text(12, 104, part, COL_MUTED, 1);
 
-    // 2-Step OTA Update Card (with live transport mode badge & progress bar)
     uint16_t ota_accent = (net->ota_mode == OTA_MODE_BLE)
                               ? COL_SKY
                               : ((net->ota_progress_pct >= 0) ? COL_GREEN : COL_ORANGE);
-    uint16_t ota_border = net->ota_running
-                              ? ota_accent
-                              : (net->ota_update_avail ? COL_GREEN : (net->ota_checking ? COL_SKY : COL_BORDER));
-    gfx_fill_round_rect(8, 119, BSP_LCD_W - 16, 86, 10, net->ota_update_avail && !net->ota_running ? COL_GREEN_DK : COL_CARD);
+    bool avail = net->sw_checked && net->sw_update_avail;
+    uint16_t ota_border = net->ota_running ? ota_accent : (avail ? COL_GREEN : (net->sw_checking ? COL_SKY : COL_BORDER));
+    gfx_fill_round_rect(8, 119, BSP_LCD_W - 16, 86, 10, avail && !net->ota_running ? COL_GREEN_DK : COL_CARD);
     gfx_draw_round_rect(8, 119, BSP_LCD_W - 16, 86, 10, ota_border);
-    gfx_text(15, 128, github ? "GITHUB RELEASE" : "OTA UPDATE", COL_MUTED, 1);
+    const char *src = net->sw_source == MATOS_SW_GITHUB          ? "GITHUB"
+                      : net->sw_source == MATOS_SW_STUDIO_LAN    ? "STUDIO"
+                      : net->sw_source == MATOS_SW_COMPANION_BLE ? "COMPANION"
+                                                                 : "UPDATE";
+    gfx_text(15, 128, src, COL_MUTED, 1);
 
     if (net->ota_running && net->ota_mode != OTA_MODE_NONE) {
         const char *badge = (net->ota_mode == OTA_MODE_BLE) ? "BLE" : "WIFI";
@@ -1010,81 +1019,76 @@ static void render_ota(const bsp_buttons_t *btn, const bsp_power_data_t *pwr,
         gfx_text(bx + 5, 128, badge, COL_BG, 1);
     }
 
+    char line[20];
     if (net->ota_running) {
-        char stline[20];
-        snprintf(stline, sizeof(stline), "%.17s", net->ota_status);
-        gfx_text(15, 145, stline, ota_accent, 1);
-
+        snprintf(line, sizeof(line), "%.17s", net->ota_status);
+        gfx_text(15, 145, line, ota_accent, 1);
         if (net->ota_progress_pct >= 0) {
-            int pct = net->ota_progress_pct;
-            if (pct > 100) pct = 100;
+            int pct = net->ota_progress_pct > 100 ? 100 : net->ota_progress_pct;
             int bar_w = BSP_LCD_W - 30;
             gfx_fill_round_rect(15, 161, bar_w, 10, 4, COL_BG);
             gfx_draw_round_rect(15, 161, bar_w, 10, 4, COL_BORDER);
             int fill_w = ((bar_w - 4) * pct) / 100;
-            if (fill_w > 0) {
-                gfx_fill_round_rect(17, 163, fill_w, 6, 3, ota_accent);
-            }
-            char dline[20];
-            snprintf(dline, sizeof(dline), "%.17s", net->ota_detail);
-            gfx_text(15, 179, dline, COL_TEXT, 1);
+            if (fill_w > 0) gfx_fill_round_rect(17, 163, fill_w, 6, 3, ota_accent);
+            snprintf(line, sizeof(line), "%.17s", net->ota_detail);
+            gfx_text(15, 179, line, COL_TEXT, 1);
         } else {
-            char dline[20];
-            snprintf(dline, sizeof(dline), "%.17s", strlen(net->ota_detail) ? net->ota_detail : "Please wait...");
-            gfx_text(15, 163, dline, COL_TEXT, 1);
+            snprintf(line, sizeof(line), "%.17s", strlen(net->ota_detail) ? net->ota_detail : "Please wait...");
+            gfx_text(15, 163, line, COL_TEXT, 1);
             gfx_text(15, 181, net->ota_mode == OTA_MODE_BLE ? "Direct Bluetooth" : "Trying Wi-Fi...", COL_MUTED, 1);
         }
         draw_footer("", "", btn);
-    } else if (github) {
-        char line[20];
-        if (net->gh_checking) {
-            snprintf(line, sizeof(line), "%.17s", net->gh_status);
-            gfx_text(15, 148, line, COL_SKY, 1);
-            draw_footer("", "Back", btn);
-        } else if (net->gh_checked && net->gh_update_avail) {
-            snprintf(line, sizeof(line), "NEW: v%.11s", net->gh_latest_ver);
-            gfx_text(15, 144, line, COL_GREEN, 1);
-            gfx_text(15, 160, "Release available", COL_TEXT, 1);
-            gfx_text(15, 178, "Hold M5: Install", COL_SKY, 1);
-            draw_footer("Check/Inst", "Back", btn);
-        } else if (net->gh_checked) {
-            gfx_text(15, 146, "Up to date!", COL_GREEN, 1);
-            snprintf(line, sizeof(line), "Latest v%.9s", net->gh_latest_ver);
-            gfx_text(15, 164, line, COL_MUTED, 1);
-            draw_footer("Check", "Back", btn);
-        } else {
-            snprintf(line, sizeof(line), "%.17s", net->gh_status[0] ? net->gh_status : "Ready");
-            gfx_text(15, 148, line, COL_TEXT, 1);
-            gfx_text(15, 168, "Press to check", COL_MUTED, 1);
-            draw_footer("Check", "Back", btn);
-        }
-    } else if (net->ota_checking) {
-        gfx_text(15, 148, "Checking Studio...", COL_SKY, 1);
+    } else if (net->sw_checking) {
+        snprintf(line, sizeof(line), "%.17s", net->sw_status);
+        gfx_text(15, 148, line, COL_SKY, 1);
         draw_footer("", "Back", btn);
-    } else if (net->ota_checked && net->ota_update_avail) {
-        char vline[22];
-        if (net->ota_version_changed && strlen(net->ota_latest_ver) > 0) {
-            snprintf(vline, sizeof(vline), "NEW: v%.12s", net->ota_latest_ver);
-            gfx_text(15, 144, vline, COL_GREEN, 1);
+    } else if (avail) {
+        if (net->sw_config_changed) {
+            gfx_text(15, 144, "New build ready", COL_ORANGE, 1);
         } else {
-            snprintf(vline, sizeof(vline), "v%.12s (Mod)", strlen(net->ota_latest_ver) ? net->ota_latest_ver : MATOS_VERSION);
-            gfx_text(15, 144, vline, COL_ORANGE, 1);
+            snprintf(line, sizeof(line), "NEW: v%.11s", net->sw_latest_ver);
+            gfx_text(15, 144, line, COL_GREEN, 1);
         }
-        gfx_text(15, 160, net->ota_config_changed ? "Config changed!" : "New build ready", COL_TEXT, 1);
-        gfx_text(15, 178, net->ota_build_needed ? "Auto-builds on OK" : "Confirm Install", COL_SKY, 1);
-        draw_footer("Check/Inst", "Back", btn);
-    } else if (net->ota_checked) {
+        snprintf(line, sizeof(line), "%.17s", net->sw_status);
+        gfx_text(15, 160, line, COL_TEXT, 1);
+        gfx_text(15, 178, "Hold M5: Install", COL_SKY, 1);
+        draw_footer("Check/Inst", "Chan/Back", btn);
+    } else if (net->sw_checked) {
         gfx_text(15, 146, "Up to date!", COL_GREEN, 1);
-        gfx_text(15, 164, "No config changes", COL_MUTED, 1);
-        draw_footer("Check", "Back", btn);
+        snprintf(line, sizeof(line), "Latest v%.9s", net->sw_latest_ver);
+        gfx_text(15, 164, line, COL_MUTED, 1);
+        draw_footer("Check", "Chan/Back", btn);
     } else {
-        char stline[20];
-        snprintf(stline, sizeof(stline), "%.17s", net->ota_status);
-        gfx_text(15, 148, stline, COL_TEXT, 1);
+        snprintf(line, sizeof(line), "%.17s", net->sw_status[0] ? net->sw_status : "Ready");
+        gfx_text(15, 148, line, COL_TEXT, 1);
         gfx_text(15, 168, "Press to check", COL_MUTED, 1);
-        draw_footer("Check", "Back", btn);
+        draw_footer("Check", "Chan/Back", btn);
     }
 
+    gfx_flush();
+}
+
+// --- Layer 4 (Software Update): update channel; every change is saved at once ---
+
+static void render_update_channel(uint8_t ch, const bsp_buttons_t *btn, const bsp_power_data_t *pwr,
+                                  const matos_net_state_t *net, const matos_mic_state_t *mic) {
+    gfx_clear(COL_BG);
+    draw_status_bar("UPDATE CHANNEL", pwr, net, mic);
+    static const char *names[3] = {"Stable", "Beta", "Alpha"};
+    static const char *subs[3] = {"Releases only", "+ Beta & RC", "All builds"};
+    const uint16_t cols[3] = {COL_GREEN, COL_SKY, COL_ORANGE};
+    for (int i = 0; i < 3; i++) {
+        int y = 34 + i * 46;
+        bool active = (i == ch);
+        gfx_fill_round_rect(8, y, BSP_LCD_W - 16, 40, 8, active ? COL_CARD_HI : COL_CARD);
+        gfx_draw_round_rect(8, y, BSP_LCD_W - 16, 40, 8, active ? cols[i] : COL_BORDER);
+        gfx_fill_round_rect(13, y + 7, 3, 26, 1, cols[i]);
+        gfx_text(21, y + 7, names[i], active ? COL_TEXT : COL_MUTED, 1);
+        gfx_text(21, y + 22, subs[i], active ? cols[i] : COL_DIM, 1);
+        if (active) gfx_text(BSP_LCD_W - 25, y + 15, "ON", cols[i], 1);
+    }
+    gfx_text_centered(178, "Saved on change", COL_DIM, 1);
+    draw_footer("Next", "Prev/Back", btn);
     gfx_flush();
 }
 
@@ -2397,7 +2401,7 @@ static bool ui_state_pack(screen_t screen, int home_sel, int settings_sel, int s
     screen_t s = screen;
     if (s == SCREEN_GAME_PLAY) s = SCREEN_GAMES;
     if (s == SCREEN_CLOCKIFY_SETTINGS) s = SCREEN_CLOCKIFY;
-    if (s == SCREEN_SET_PAIR || s == SCREEN_SET_WIFI_OTA || s == SCREEN_SET_GITHUB_OTA) s = SCREEN_SET_STUDIO;
+    if (s == SCREEN_SET_PAIR || s == SCREEN_SET_SW_UPDATE || s == SCREEN_SET_UPDATE_CHANNEL) s = SCREEN_SET_STUDIO;
     if (s == SCREEN_POWEROFF_COUNTDOWN || s == SCREEN_OVERHEAT_SHUTDOWN) return false;
     *out = UI_STATE_VALID | ((uint32_t)s & 0x3F) | ((uint32_t)(home_sel & 0xF) << 6) |
            ((uint32_t)(settings_sel & 0xF) << 10) | ((uint32_t)(studio_sel & 0x7) << 14) |
@@ -2474,6 +2478,7 @@ void app_main(void) {
     float carousel_pos = 0.0f;
     int settings_sel = 0;
     int studio_sel = 0;
+    uint8_t upd_ch_sel = 0, upd_ch_entry = 0;
     int radio_sel = 0;
     int display_sel = 0;
     int autooff_sel = 0;
@@ -2622,8 +2627,8 @@ void app_main(void) {
                 bsp_lcd_set_brightness(pcfg.display_brightness_pct);
                 bsp_lcd_sleep(false);
             }
-            if (screen != SCREEN_SET_WIFI_OTA && screen != SCREEN_SET_GITHUB_OTA) {
-                screen = SCREEN_SET_WIFI_OTA;
+            if (screen != SCREEN_SET_SW_UPDATE) {
+                screen = SCREEN_SET_SW_UPDATE;
                 last_render_hash = 0xFFFFFFFFu;
             }
         }
@@ -2740,9 +2745,10 @@ void app_main(void) {
             // On the OTA screen keep Wi-Fi up (connect on entry, no 20 s idle power-down) so a Wi-Fi download is
             // ready when the user confirms the update instead of reconnecting (and failing) at that moment.
             static bool s_ota_screen_prev = false;
-            bool ota_screen = (screen == SCREEN_SET_WIFI_OTA || screen == SCREEN_SET_GITHUB_OTA);
+            // With a Companion on Bluetooth no Wi-Fi is needed (and a Wi-Fi out of range would only stall the update).
+            bool ota_screen = (screen == SCREEN_SET_SW_UPDATE || screen == SCREEN_SET_UPDATE_CHANNEL);
             if (ota_screen) {
-                if (!s_ota_screen_prev && radio_wifi_en) matos_wifi_request();
+                if (!s_ota_screen_prev && radio_wifi_en && !matos_ble_proxy_ready()) matos_wifi_request();
                 matos_wifi_touch_demand();
             }
             s_ota_screen_prev = ota_screen;
@@ -3100,12 +3106,9 @@ void app_main(void) {
                     last_render_hash = 0xFFFFFFFFu;
                     if (studio_sel == 0) {
                         screen = SCREEN_SET_PAIR;
-                    } else if (studio_sel == 1) {
-                        screen = SCREEN_SET_WIFI_OTA;
-                        matos_ota_check(MATOS_VERSION);
                     } else {
-                        screen = SCREEN_SET_GITHUB_OTA;
-                        matos_ota_github_check(MATOS_VERSION);
+                        screen = SCREEN_SET_SW_UPDATE;
+                        matos_sw_check(MATOS_VERSION);
                     }
                 }
                 if (btn.b_long_press) {
@@ -3261,13 +3264,19 @@ void app_main(void) {
                 }
                 break;
 
-            case SCREEN_SET_WIFI_OTA:
-                if (btn.a_short_press) {
-                    matos_ota_check(MATOS_VERSION);
+            case SCREEN_SET_SW_UPDATE:
+                if (btn.a_short_press && !net.ota_running) {
+                    matos_sw_check(MATOS_VERSION);
                     last_render_hash = 0xFFFFFFFFu;
                 }
-                if (btn.a_long_press && net.ota_checked && net.ota_update_avail) {
-                    matos_ota_trigger();
+                if (btn.a_long_press && !net.ota_running && net.sw_checked && net.sw_update_avail) {
+                    matos_sw_install();
+                    last_render_hash = 0xFFFFFFFFu;
+                }
+                if (btn.b_short_press && !net.ota_running && !net.sw_checking) {
+                    upd_ch_sel = matos_config_get_update_channel();
+                    upd_ch_entry = upd_ch_sel;
+                    screen = SCREEN_SET_UPDATE_CHANNEL;
                     last_render_hash = 0xFFFFFFFFu;
                 }
                 if (btn.b_long_press && !net.ota_running) {
@@ -3276,17 +3285,21 @@ void app_main(void) {
                 }
                 break;
 
-            case SCREEN_SET_GITHUB_OTA:
-                if (btn.a_short_press && !net.ota_running) {
-                    matos_ota_github_check(MATOS_VERSION);
+            case SCREEN_SET_UPDATE_CHANNEL:
+                // The Companion may change the channel while this screen is open: always show the stored one
+                if (matos_config_get_update_channel() != upd_ch_sel) {
+                    upd_ch_sel = matos_config_get_update_channel();
                     last_render_hash = 0xFFFFFFFFu;
                 }
-                if (btn.a_long_press && !net.ota_running && net.gh_checked && net.gh_update_avail) {
-                    matos_ota_github_install();
+                if (btn.a_short_press || btn.b_short_press) {
+                    upd_ch_sel = (uint8_t)((upd_ch_sel + (btn.a_short_press ? 1 : 2)) % 3);
+                    matos_config_set_update_channel(upd_ch_sel);
                     last_render_hash = 0xFFFFFFFFu;
                 }
-                if (btn.b_long_press && !net.ota_running) {
-                    screen = SCREEN_SET_STUDIO;
+                if (btn.b_long_press) {
+                    screen = SCREEN_SET_SW_UPDATE;
+                    // A different channel may need a different build: check again right away
+                    if (upd_ch_sel != upd_ch_entry) matos_sw_check(MATOS_VERSION);
                     last_render_hash = 0xFFFFFFFFu;
                 }
                 break;
@@ -3662,7 +3675,8 @@ void app_main(void) {
                    + (uint32_t)radio_wifi_en * 11u + (uint32_t)radio_ble_en * 13u
                    + (uint32_t)stu_wifi_ok * 53u + (uint32_t)usb_data_host * 71u
                    + (uint32_t)mic.ble_connected * 83u + (uint32_t)pair.paired * 29u
-                   + (uint32_t)net.gh_checked * 43u + (uint32_t)net.gh_update_avail * 61u;
+                   + (uint32_t)net.sw_checked * 43u + (uint32_t)net.sw_update_avail * 61u
+                   + (uint32_t)matos_config_get_update_channel() * 97u;
             } else if (screen == SCREEN_CLOCKIFY_SETTINGS) {
                 h ^= (uint32_t)clk_settings_sel * 41u;
             } else if (screen == SCREEN_SET_DISPLAY) {
@@ -3676,15 +3690,18 @@ void app_main(void) {
                 h ^= (uint32_t)pair.paired * 19u + (uint32_t)pair.pairing * 37u + (uint32_t)pair.studio_seen * 53u
                    + (uint32_t)pair.code[0] * 11u + (uint32_t)pair.code[3] * 29u + (uint32_t)pair.studio_host[0] * 17u
                    + (uint32_t)mic.ble_connected * 71u + (uint32_t)mic.last_ble_msg[0] * 13u;
-            } else if (screen == SCREEN_SET_WIFI_OTA || screen == SCREEN_SET_GITHUB_OTA) {
+            } else if (screen == SCREEN_SET_UPDATE_CHANNEL) {
+                h ^= (uint32_t)upd_ch_sel * 41u;
+            } else if (screen == SCREEN_SET_SW_UPDATE) {
                 uint32_t sh = 2166136261u;
                 for (const char *p = net.ota_status; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;
                 for (const char *p = net.ota_detail; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;
-                for (const char *p = net.gh_status; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;
-                for (const char *p = net.gh_latest_ver; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;
-                sh ^= ((uint32_t)net.gh_checking * 89u) ^ ((uint32_t)net.gh_checked * 97u) ^ ((uint32_t)net.gh_update_avail * 101u);
-                h ^= sh ^ ((uint32_t)net.ota_running * 83u) ^ ((uint32_t)net.ota_checking * 47u)
-                   ^ ((uint32_t)net.ota_checked * 31u) ^ ((uint32_t)net.ota_update_avail * 67u)
+                for (const char *p = net.sw_status; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;
+                for (const char *p = net.sw_latest_ver; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;
+                sh ^= ((uint32_t)net.sw_checking * 89u) ^ ((uint32_t)net.sw_checked * 97u) ^ ((uint32_t)net.sw_update_avail * 101u)
+                    ^ ((uint32_t)net.sw_source * 47u) ^ ((uint32_t)matos_ble_proxy_ready() * 31u)
+                    ^ ((uint32_t)matos_config_get_update_channel() * 67u);
+                h ^= sh ^ ((uint32_t)net.ota_running * 83u)
                    ^ ((uint32_t)net.ota_mode * 131u) ^ ((uint32_t)(net.ota_progress_pct + 2) * 193u)
                    ^ ((uint32_t)net.connected * 53u) ^ ((uint32_t)net.connecting * 59u)
                    ^ ((uint32_t)mic.ble_connected * 71u) ^ ((uint32_t)net.ip[0] * 17u);
@@ -3731,11 +3748,11 @@ void app_main(void) {
                     case SCREEN_SET_PAIR:
                         render_settings_pair(&btn, &pwr, &net, &mic, &pair);
                         break;
-                    case SCREEN_SET_WIFI_OTA:
-                        render_ota(&btn, &pwr, &net, &mic, false);
+                    case SCREEN_SET_SW_UPDATE:
+                        render_sw_update(&btn, &pwr, &net, &mic);
                         break;
-                    case SCREEN_SET_GITHUB_OTA:
-                        render_ota(&btn, &pwr, &net, &mic, true);
+                    case SCREEN_SET_UPDATE_CHANNEL:
+                        render_update_channel(upd_ch_sel, &btn, &pwr, &net, &mic);
                         break;
                     case SCREEN_SET_POWER:
                         render_settings_power(&btn, &pwr, &net, &mic);

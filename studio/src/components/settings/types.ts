@@ -55,6 +55,7 @@ export interface DeviceConfig {
   matty_time?: number;
   matty_weather?: number;
   matty_events?: number;
+  update_channel?: "stable" | "beta" | "alpha";
 }
 
 export function getEnabledApps(cfg: DeviceConfig | null | undefined): StickAppId[] {

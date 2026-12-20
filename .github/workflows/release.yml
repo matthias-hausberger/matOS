@@ -145,7 +145,7 @@ jobs:
           body: |
             ### MatOS firmware for the M5StickS3
             - **Install or update in the browser:** open https://matoscompanion.mattxp.com in Chrome or Edge and connect the stick over USB-C or Bluetooth.
-            - **Update without a computer:** on the stick, open the OTA screen and choose *Update from GitHub* (needs Wi-Fi).
+            - **Update without a computer:** on the stick, open *Settings → Studio → Software Update* (needs Wi-Fi). A side-button press there picks the channel: stable, beta or alpha.
 
             ### Files
             - `MatOS-m5sticks3.bin` — full 8 MB flash image from `0x0` (blank or brand-new sticks).

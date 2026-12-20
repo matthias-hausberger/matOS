@@ -42,12 +42,17 @@ async function main() {
     if (batch.length < 100) break;
   }
 
-  const usable = all
+  const sorted = all
     .filter((r) => !r.draft)
     .map((r) => ({ release: r, assets: Object.fromEntries(r.assets.map((a) => [a.name, a])) }))
     .filter(({ assets }) => assets["manifest.json"] && assets[FILES.ota] && assets[FILES.full])
-    .sort((a, b) => Date.parse(b.release.published_at) - Date.parse(a.release.published_at))
-    .slice(0, KEEP);
+    .sort((a, b) => Date.parse(b.release.published_at) - Date.parse(a.release.published_at));
+  const usable = sorted.slice(0, KEEP);
+  // Many alpha builds must not push the newest stable or beta release out of the list
+  for (const wanted of [(r) => !r.prerelease, (r) => /beta|rc/i.test(r.tag_name)]) {
+    const newest = sorted.find(({ release }) => wanted(release));
+    if (newest && !usable.includes(newest)) usable.push(newest);
+  }
 
   await rm(OUT_DIR, { recursive: true, force: true });
   await mkdir(OUT_DIR, { recursive: true });

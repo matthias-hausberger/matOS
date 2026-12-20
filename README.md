@@ -48,7 +48,7 @@ You can turn each app on or off and change their order. Settings are kept when t
 
 - **Install MatOS on a brand-new stick** over USB-C with one click. You don't need drivers or tools.
 - **Pair** a stick over USB-C, or over Bluetooth with a 4-digit PIN from the stick.
-- **Update** over USB-C or Bluetooth from the stable or beta channel. USB-C updates keep the stick's settings, unless you choose to reset them.
+- **Update** over USB-C or Bluetooth from the stable, beta or alpha channel. USB-C updates keep the stick's settings, unless you choose to reset them.
 - **Configure everything**: which apps are shown and in what order, Matty, screen timeouts, Wi-Fi networks, Clockify, the weather location and voice settings.
 - **Use the live tools**: a live waveform and the latest push-to-talk recording, the walkie-talkie from your computer, and the weather card.
 - **Manage several sticks** in one browser. The Companion keeps its pairing tokens in that browser's local storage.
@@ -72,9 +72,11 @@ You can turn each app on or off and change their order. Settings are kept when t
 ## Getting started
 
 1. Open **[matoscompanion.mattxp.com](https://matoscompanion.mattxp.com)** in Chrome or Edge.
-2. Connect the stick with a USB-C cable and click **Add Device → Install Latest MatOS & Pair**. Then select the stick's serial port.
-   - If the stick does not show up, hold the power button on its side for about 2 seconds until the green LED blinks. This puts the stick in download mode. Then try again.
-3. Change the settings and click **Save to Device**.
+2. Connect the stick with a USB-C cable.
+   - **Brand-new stick:** first hold the power button on its side for about 2 seconds until the green LED blinks. This puts the stick in download mode. You only need this once: MatOS restarts into download mode by itself for later updates.
+3. Click **Add Device → Install Latest MatOS & Pair** and select the stick's serial port.
+   - When the install is done, the stick should restart on its own. If it doesn't (common after manual download mode), press the power button on its side once. The Companion waits up to a minute for the stick and then pairs it.
+4. Change the settings and click **Save to Device**.
 
 If the stick already runs MatOS, click **Add Device → Find stick over Bluetooth**. On the stick, open **Settings → Studio → Pairing** and hold M5 to show the PIN.
 
@@ -84,8 +86,10 @@ If the stick already runs MatOS, click **Add Device → Find stick over Bluetoot
 
 ### Updating
 
-- **In the Companion:** click **Check for Updates**. The arrow next to it lets you switch between the stable and beta channel.
-- **On the stick, without a computer:** open **Settings → Studio → GitHub Update**. When Wi-Fi is set up, the stick downloads the latest release from GitHub and installs it.
+The update channel is a setting on the stick: **stable** (releases only), **beta** (also betas and release candidates) or **alpha** (every build). Switching to a more stable channel offers that channel's newest build, even if it is older than the one installed.
+
+- **In the Companion:** open the **Firmware** section, pick the channel and click **Check for Updates**.
+- **On the stick:** open **Settings → Studio → Software Update**. When the stick is connected to a Companion over Bluetooth, the update comes through the Companion and needs no Wi-Fi. Otherwise the stick downloads the newest release of its channel from GitHub over Wi-Fi. Press the side button there to choose the channel (M5 switches, hold the side button to go back).
 
 ## Controls
 
@@ -154,7 +158,7 @@ The **Release MatOS** workflow (`.github/workflows/release.yml`) checks that the
 - `MatOS-m5sticks3-ota.bin`: the app image only, for updates over Wi-Fi and Bluetooth
 - `manifest.json`: the version, sizes and SHA-256 checksums
 
-Tags that contain `alpha`, `beta`, `rc`, `nightly` or `dev` become pre-releases.
+Tags that contain `alpha`, `beta`, `rc`, `nightly` or `dev` become pre-releases, for example `v0.12.0-beta.1` or `v0.12.0-alpha.2` (`MATOS_VERSION` must match). Beta and RC tags go to the beta channel, all other pre-releases to the alpha channel. The deployed Companion always comes from `main`, so raise `max_fw` there before you tag a pre-release with a newer minor version.
 
 ## Deployment
 

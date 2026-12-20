@@ -13,7 +13,6 @@ const WALKIE_CHAR = uuid(6);
 const WRITE_CHUNK = 160; // JSON writes with response stay well below the ATT MTU
 const OTA_CHUNK = 177; // OTA data per write-without-response packet (+5 B header fits a 185 B MTU)
 const OTA_WINDOW = 8192;
-const LAST_DEVICE_KEY = "matos.ble.lastDeviceId";
 
 export type BleStatus = "idle" | "connecting" | "connected" | "reconnecting";
 
@@ -124,6 +123,11 @@ export class BleLink {
    */
   onStickUpdate: (() => Promise<{ token: string; loadBinary: () => Promise<Uint8Array>; log: (l: string) => void } | null>) | null =
     null;
+  /**
+   * The hosted web app has no Studio: the stick's Studio requests (127.0.0.1 over the Bluetooth proxy) are answered here,
+   * e.g. GET /api/ota/check for Software Update. Returns null for paths it does not serve.
+   */
+  onStudioRequest: ((path: string) => Promise<{ status: number; body: string } | null>) | null = null;
   private ctrlRx = "";
   private configWaiter: { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void } | null = null;
   private proxyRx = "";
@@ -145,34 +149,17 @@ export class BleLink {
     this.state.emit(this.snapshot);
   }
 
-  /** Opens the browser's device picker (needs a click). */
-  async connect(): Promise<void> {
+  /** Opens the browser's device picker (needs a click); with a name it only lists that stick. */
+  async connect(name?: string): Promise<void> {
     const device = await navigator.bluetooth.requestDevice({
-      filters: [{ services: [MATOS_SERVICE] }, { namePrefix: "MatOS" }],
+      filters: name ? [{ name }] : [{ services: [MATOS_SERVICE] }, { namePrefix: "MatOS" }],
       optionalServices: [MATOS_SERVICE],
     });
     await this.attach(device);
   }
 
-  /** Reconnects to the stick picked earlier without the picker (needs Chrome's persistent Bluetooth permissions). */
-  async restore(): Promise<boolean> {
-    const lastId = localStorage.getItem(LAST_DEVICE_KEY);
-    if (!lastId || !navigator.bluetooth?.getDevices) return false;
-    try {
-      const devices = await navigator.bluetooth.getDevices();
-      const device = devices.find((d) => d.id === lastId);
-      if (!device) return false;
-      await this.attach(device);
-      return true;
-    } catch {
-      this.set({ status: "idle", error: null });
-      return false;
-    }
-  }
-
   async disconnect(): Promise<void> {
     this.manualDisconnect = true;
-    localStorage.removeItem(LAST_DEVICE_KEY);
     this.device?.gatt?.disconnect();
     this.reset("idle");
   }
@@ -199,7 +186,6 @@ export class BleLink {
     this.set({ status: "connecting", name: device.name || "MatOS", error: null });
     try {
       await this.setupGatt(device);
-      localStorage.setItem(LAST_DEVICE_KEY, device.id);
     } catch (e) {
       device.gatt?.disconnect();
       this.reset("idle", e instanceof Error ? e.message : String(e));
@@ -213,22 +199,33 @@ export class BleLink {
     if (!this.manualDisconnect && wasConnected) void this.reconnectLoop();
   };
 
+  /** Rides out short drops (a stick rebooting after an update); gives up after a few attempts. */
   private async reconnectLoop() {
     const device = this.device;
-    for (let attempt = 0; device && !this.manualDisconnect && this.device === device; attempt++) {
+    for (let attempt = 0; attempt < 5 && device && !this.manualDisconnect && this.device === device; attempt++) {
       await sleep(Math.min(15000, 1500 * (attempt + 1)));
       if (this.manualDisconnect || this.device !== device || this.connected) return;
       try {
         await this.setupGatt(device);
         return;
       } catch {
-        // keep trying while the page is open
+        // try again
       }
+    }
+    if (this.device === device && !this.connected && !this.manualDisconnect) {
+      this.reset("idle", "Lost the Bluetooth connection. Click Connect to try again.");
     }
   }
 
   private async setupGatt(device: BluetoothDevice) {
-    const server = await device.gatt!.connect();
+    // gatt.connect() never settles when the stick is off or out of range
+    const server = await Promise.race([
+      device.gatt!.connect(),
+      sleep(20000).then(() => {
+        device.gatt?.disconnect();
+        throw new Error(`${device.name || "The stick"} did not answer over Bluetooth. Is it switched on and nearby?`);
+      }),
+    ]);
     const service = await server.getPrimaryService(MATOS_SERVICE);
     this.chars.clear();
     const optional = async (id: string) => {
@@ -442,7 +439,11 @@ export class BleLink {
       // The stick addresses Studio as 127.0.0.1:<port it was paired with>. Send those requests to this page's own
       // server instead (its /api proxy reaches the right port); the hosted web app has no Studio to ask.
       const loopback = url.match(/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(\/.*)?$/i);
-      if (loopback && IS_WEB) {
+      const local = loopback && IS_WEB ? await this.onStudioRequest?.(loopback[1] || "/") : null;
+      if (local) {
+        status = local.status;
+        body = local.body;
+      } else if (loopback && IS_WEB) {
         status = 503;
         body = "No local Studio in the web app";
       } else {

@@ -76,6 +76,7 @@ const PUSH_KEYS = [
   "wispr_enabled",
   "wispr_hotkey",
   "enabled_apps",
+  "update_channel",
   ...Object.keys(MATTY_MAX),
 ];
 
@@ -193,6 +194,8 @@ export function normalizePulledConfig(raw: Record<string, unknown>, base: Device
   if (typeof raw.display_brightness_pct === "number")
     out.display_brightness_pct = clampInt(raw.display_brightness_pct, 10, 100);
   if (raw.enabled_apps !== undefined && raw.enabled_apps !== null) out.enabled_apps = normalizeApps(raw.enabled_apps);
+  if (raw.update_channel === "stable" || raw.update_channel === "beta" || raw.update_channel === "alpha")
+    out.update_channel = raw.update_channel;
   return out;
 }
 

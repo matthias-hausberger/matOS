@@ -61,6 +61,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "matty_time": 0,
     "matty_weather": 0,
     "matty_events": 1,
+    "update_channel": "stable",
     "release_channel": "",
 }
 
@@ -317,6 +318,9 @@ def merge_device_config(patch: dict[str, Any]) -> dict[str, Any]:
                 cfg[k] = max(10, min(100, int(patch[k])))
             elif k == "enabled_apps":
                 cfg[k] = _normalize_enabled_apps(patch[k])
+            elif k == "update_channel":
+                if str(patch[k]) in ("stable", "beta", "alpha"):
+                    cfg[k] = str(patch[k])
             elif k == "release_channel":
                 ch = str(patch[k]).strip().lower()
                 cfg[k] = ch if ch in VALID_RELEASE_CHANNELS else ""
@@ -517,6 +521,7 @@ def build_device_push_payload(
         "wispr_enabled",
         "wispr_hotkey",
         "enabled_apps",
+        "update_channel",
         *MATTY_MAX,
     ):
         if k in src and src[k] is not None:
@@ -637,6 +642,8 @@ def normalize_pulled_device_config(raw: dict[str, Any]) -> dict[str, Any]:
     for k, hi in MATTY_MAX.items():
         if isinstance(raw.get(k), (int, float)):
             out[k] = max(0, min(hi, int(raw[k])))
+    if raw.get("update_channel") in ("stable", "beta", "alpha"):
+        out["update_channel"] = raw["update_channel"]
     for k in ("display_off_bat_s", "auto_off_bat_s", "display_off_usb_s", "auto_off_usb_s"):
         if isinstance(raw.get(k), (int, float)):
             out[k] = max(0, min(14400, int(raw[k])))

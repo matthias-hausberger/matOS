@@ -1,6 +1,20 @@
 import { ESPLoader, Transport } from "esptool-js";
 
+/** Chrome only says "Failed to open serial port" when another tab or app already holds the port. */
+function explainOpenError(e: unknown): Error {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/failed to open serial port/i.test(msg))
+    return new Error(
+      "The stick's USB-C port is in use by another tab or app (for example the local Studio, another Companion tab or a serial monitor). Close it there and try again."
+    );
+  return e instanceof Error ? e : new Error(msg);
+}
+
 const ESPRESSIF_VID = 0x303a;
+/** USB product ID of the ESP32-S3's built-in USB-Serial-JTAG (ROM download mode and MatOS). Only this one can be reset remotely. */
+const USB_JTAG_PID = 0x1001;
+const DOWNLOAD_MODE_HINT =
+  "Hold the power button on the side of the stick for about 2 seconds until the green LED blinks (download mode), then click Install again and choose the port again.";
 const NVS_START = 0x9000;
 const NVS_END = 0xf000;
 const FLASH_BAUD = 460800;
@@ -54,6 +68,12 @@ export class SerialLink {
   private waiters: { prefix: string[]; resolve: (line: string) => void }[] = [];
   readonly history: SerialLine[] = [];
 
+  constructor() {
+    if (typeof navigator !== "undefined" && "serial" in navigator) {
+      navigator.serial.addEventListener("connect", this.onAnyPortConnect);
+    }
+  }
+
   get current(): SerialState {
     return this.snapshot;
   }
@@ -94,19 +114,6 @@ export class SerialLink {
     await this.use(port);
   }
 
-  /** Re-opens a port the user already granted earlier. */
-  async restore(): Promise<boolean> {
-    const ports = await navigator.serial.getPorts();
-    const port = ports.find((p) => p.getInfo().usbVendorId === ESPRESSIF_VID);
-    if (!port) return false;
-    try {
-      await this.use(port);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   private async use(port: SerialPort) {
     if (this.port && this.port !== port) await this.forget();
     this.port = port;
@@ -133,16 +140,49 @@ export class SerialLink {
 
   private onPortBack = () => {
     if (this.snapshot.status !== "waiting") return;
-    void this.openMonitor()
-      .then(() => this.identify())
-      .catch(() => {});
+    void this.reopen();
   };
+
+  /** Chrome may hand out a new SerialPort object when the stick re-enumerates after a manual restart. */
+  private onAnyPortConnect = (e: Event) => {
+    const port = e.target as SerialPort;
+    if (this.snapshot.status !== "waiting" || port === this.port) return;
+    if (port.getInfo().usbVendorId !== ESPRESSIF_VID) return;
+    if (this.port) {
+      this.port.removeEventListener("disconnect", this.onPortGone);
+      this.port.removeEventListener("connect", this.onPortBack);
+    }
+    this.port = port;
+    port.addEventListener("disconnect", this.onPortGone);
+    port.addEventListener("connect", this.onPortBack);
+    void this.reopen();
+  };
+
+  /** Re-opens the log after the stick came back; right after enumeration the port can refuse to open for a moment. */
+  private async reopen(attempts = 120) {
+    const port = this.port;
+    for (let i = 0; i < attempts && this.port === port && this.snapshot.status === "waiting"; i++) {
+      try {
+        await this.openMonitor();
+        void this.identify();
+        return;
+      } catch {
+        await sleep(500);
+      }
+    }
+  }
 
   private async openMonitor() {
     const port = this.port;
     if (!port) throw new Error("No USB-C port selected");
     // A second open() on the same port throws; only open when it is closed.
-    if (!port.readable) await port.open({ baudRate: MONITOR_BAUD });
+    if (!port.readable) {
+      try {
+        await port.open({ baudRate: MONITOR_BAUD });
+      } catch (e) {
+        throw explainOpenError(e);
+      }
+    }
     this.set({ status: "open", error: null });
     this.readLoop = this.pump(port);
   }
@@ -277,9 +317,11 @@ export class SerialLink {
     if (typeof payload.pair_token === "string" && payload.pair_token) this.set({ stickPaired: true });
   }
 
-  /** Finds out which stick is plugged in (blank sticks without MatOS stay unknown). */
+  /** Finds out which stick is plugged in (blank sticks without MatOS stay unknown). MatOS needs a few seconds to boot. */
   async identify(): Promise<void> {
-    for (let i = 0; i < 3 && this.snapshot.status === "open"; i++) {
+    const port = this.port;
+    const deadline = Date.now() + 45_000;
+    while (this.snapshot.status === "open" && this.port === port && Date.now() < deadline) {
       try {
         await this.readConfig();
         return;
@@ -317,7 +359,18 @@ export class SerialLink {
           },
         },
       });
-      const chip = await loader.main();
+      if (port.getInfo().usbProductId !== USB_JTAG_PID)
+        onLog(`The firmware on this stick cannot be restarted into download mode from the browser. ${DOWNLOAD_MODE_HINT}`);
+      let timer = 0;
+      const chip = await Promise.race([
+        loader.main(),
+        new Promise<never>((_, reject) => {
+          timer = window.setTimeout(
+            () => reject(new Error(`The stick did not answer in download mode. ${DOWNLOAD_MODE_HINT}`)),
+            30_000
+          );
+        }),
+      ]).finally(() => window.clearTimeout(timer));
       if (!/ESP32-S3/i.test(chip)) throw new Error(`This is a ${chip}, not an M5StickS3 (ESP32-S3).`);
       if (files.length > 1) onLog("Keeping the stick's settings (NVS 0x9000-0xF000 is not written).");
       const total = files.reduce((n, f) => n + f.data.length, 0);
@@ -334,11 +387,15 @@ export class SerialLink {
           opts.onProgress?.(Math.floor((done.reduce((a, b) => a + b, 0) * 100) / total));
         },
       });
+      opts.onProgress?.(100);
       await loader.after("hard_reset");
-      onLog("Flash complete. The stick is restarting.");
+      onLog(
+        "Flash complete. If the stick does not restart by itself within a few seconds, press the power button on its side once."
+      );
     } catch (e) {
-      this.set({ error: e instanceof Error ? e.message : String(e) });
-      throw e;
+      const err = explainOpenError(e);
+      this.set({ error: err.message });
+      throw err;
     } finally {
       try {
         await transport.disconnect();
@@ -349,16 +406,8 @@ export class SerialLink {
     }
 
     // The ESP32-S3 re-enumerates on USB after the reset; reopen the log once it is back.
-    for (let i = 0; i < 20 && this.port === port; i++) {
-      await sleep(500);
-      try {
-        await this.openMonitor();
-        void this.identify();
-        return;
-      } catch {
-        // not back yet
-      }
-    }
+    await sleep(500);
+    await this.reopen();
   }
 }
 

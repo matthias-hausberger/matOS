@@ -4,6 +4,7 @@ import { bluetoothSupported, serialSupported } from "../companion/env";
 import type { CompanionController } from "../companion/useCompanion";
 import { evaluateCompatibility } from "../companion/version";
 import { ClockifyCard } from "./ClockifyCard";
+import { ConnectModal } from "./ConnectModal";
 import { DeploySection } from "./DeploySection";
 import { DeviceConfigCard, SettingsTab } from "./DeviceConfigCard";
 import { DeviceSelectorBar } from "./DeviceSelectorBar";
@@ -12,6 +13,7 @@ import { UpdateStatusBanner } from "./UpdateStatusBanner";
 import { WalkieTalkieCard } from "./WalkieTalkieCard";
 import { WeatherCard } from "./WeatherCard";
 import { getEnabledApps } from "./settings/types";
+import { ReleaseChannel } from "../types";
 import { useDeviceConfig } from "./settings/useDeviceConfig";
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -25,6 +27,7 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
   const [pairingNow, setPairingNow] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
   const [openAddModal, setOpenAddModal] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
   const [settingsFocus, setSettingsFocus] = useState<{ tab: SettingsTab; seq: number } | null>(null);
   const autoScannedRef = useRef(false);
   const settingsCardRef = useRef<HTMLDivElement | null>(null);
@@ -38,6 +41,8 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
 
   const isUnlocked = Boolean(selectedDevice?.paired);
   const compat = evaluateCompatibility(selectedDevice?.version);
+  // An unreachable stick has no known firmware; that is not a compatibility problem
+  const deviceOffline = Boolean(selectedDevice && selectedDevice.kind === "hardware" && !selectedDevice.online);
   const bleHere = Boolean(selectedDevice && c.isBleFor(selectedDevice.id));
   const usbHere = Boolean(selectedDevice && c.isUsbFor(selectedDevice.id));
 
@@ -61,6 +66,22 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
 
   // Strict Compatibility Gate: NEVER pull or push live settings while stick firmware is incompatible with this Companion!
   const dc = useDeviceConfig(compat.compatible ? selectedDevice : null, c.configTransport);
+
+  // The update channel lives on the stick: follow it when the stick reports one (a local build stays a local build)
+  const stickChannel = dc.cfg?.update_channel;
+  const companionChannel = c.matos?.release_channel;
+  useEffect(() => {
+    if (!stickChannel || companionChannel === "local" || companionChannel === stickChannel) return;
+    void c.setChannel(stickChannel).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDevice?.id, stickChannel]);
+
+  const changeChannel = async (ch: ReleaseChannel) => {
+    if (ch !== "local" && dc.cfg && dc.canSave) {
+      await dc.saveKeys("update_channel", ["update_channel"], { ...dc.cfg, update_channel: ch });
+    }
+    await c.setChannel(ch);
+  };
 
   useEffect(() => {
     setPinInput("");
@@ -138,7 +159,34 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
         )}
 
         {/* 1b. TOP UPDATE & COMPATIBILITY BANNER (directly under Device Selector & Check for Updates) */}
-        {selectedDevice && (
+        {selectedDevice && deviceOffline && (
+          <section className="rounded-2xl border border-sky-500/40 bg-sky-500/8 dark:bg-sky-950/30 p-5 shadow-card flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/35 text-sky-600 dark:text-sky-300 flex items-center justify-center shrink-0">
+                <Link2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h3 className="text-sm font-bold text-fg">{selectedDevice.name} is not connected</h3>
+                <p className="text-xs text-fg-secondary leading-relaxed">
+                  Connect it over Bluetooth{c.isWeb ? "" : ", Wi-Fi"} or USB-C to see its firmware, tools and settings.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConnectOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-600 text-white shadow-xs cursor-pointer shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              Connect
+            </button>
+          </section>
+        )}
+        {connectOpen && selectedDevice && (
+          <ConnectModal c={c} device={selectedDevice} onClose={() => setConnectOpen(false)} />
+        )}
+
+        {selectedDevice && !deviceOffline && (
           <UpdateStatusBanner
             c={c}
             selectedDevice={selectedDevice}
@@ -264,8 +312,8 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
           </section>
         ) : !compat.compatible ? (
           /* INCOMPATIBLE FIRMWARE / NO FIRMWARE: Hide all Tools & Settings to prevent accidental overrides! */
-          compat.status !== "too_new" ? (
-            <DeploySection c={c} selectedDevice={selectedDevice} defaultOpen
+          !deviceOffline && compat.status !== "too_new" ? (
+            <DeploySection c={c} selectedDevice={selectedDevice} onChannelChange={changeChannel} defaultOpen
             />
           ) : null
         ) : !isUnlocked ? (
@@ -358,7 +406,7 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
               )}
             </section>
 
-            <DeploySection c={c} selectedDevice={selectedDevice} />
+            <DeploySection c={c} selectedDevice={selectedDevice} onChannelChange={changeChannel} />
           </div>
         ) : (
           /* PAIRED STICK: Clean 2-column Tool Cards + Unified Settings Hub (Apps & Tools + Power + Connectivity + Tools + Firmware) */
@@ -412,7 +460,7 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
                     : null
                 }
                 batteryPct={selectedDevice.battery_pct ?? null}
-                firmwareProps={{ c, selectedDevice }}
+                firmwareProps={{ c, selectedDevice, onChannelChange: changeChannel }}
                 onPairAgain={() => setOpenAddModal(true)}
               />
             </div>
