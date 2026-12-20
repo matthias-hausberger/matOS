@@ -41,6 +41,24 @@ jobs:
             echo "Tag $TAG does not match MATOS_VERSION \"$SRC_VER\" in firmware/matos/main/main.c" >&2
             exit 1
           fi
+          COMPAT=studio/src/companion/compat.json
+          python3 - "$VER" "$COMPAT" <<'PY' || exit 1
+          import json, sys
+          ver, path = sys.argv[1], sys.argv[2]
+          c = json.load(open(path))
+          def key(v):
+              core, _, pre = v.lstrip("v").partition("-")
+              nums = [int(x) for x in core.split(".")[:3]]
+              return nums + [0 if pre else 1]
+          errs = []
+          if c.get("companion_version") != ver:
+              errs.append(f'companion_version "{c.get("companion_version")}" in {path} does not match {ver}')
+          if key(ver)[:3] < key(c["min_fw"])[:3] or key(ver)[:3] > key(c["max_fw"])[:3]:
+              errs.append(f'{ver} is outside min_fw {c["min_fw"]} .. max_fw {c["max_fw"]} in {path}')
+          for e in errs:
+              print(e, file=sys.stderr)
+          sys.exit(1 if errs else 0)
+          PY
           LOW="$(echo "$TAG" | tr '[:upper:]' '[:lower:]')"
           if [[ "$LOW" == *alpha* || "$LOW" == *beta* || "$LOW" == *rc* || "$LOW" == *nightly* || "$LOW" == *dev* ]]; then
             PRE=true
