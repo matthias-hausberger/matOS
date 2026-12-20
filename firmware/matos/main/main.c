@@ -26,7 +26,7 @@
 #include "matos_weather.h"
 #include "matos_wifi_ota.h"
 
-#define MATOS_VERSION "0.11.4"
+#define MATOS_VERSION "0.11.5-beta.1"
 
 static const char *TAG = "MatOS";
 
@@ -59,6 +59,7 @@ typedef enum {
     SCREEN_POMODORO, // appended last so persisted screen ids stay valid
     SCREEN_MATTY,
     SCREEN_SET_UPDATE_CHANNEL,
+    SCREEN_UPDATE_PROMPT, // startup check found a newer version
 } screen_t;
 
 #define HOME_APP_COUNT    9
@@ -1012,6 +1013,35 @@ static void render_settings_power(const bsp_buttons_t *btn, const bsp_power_data
 }
 
 // --- Layer 3 (Settings): Wi-Fi & 2-Step OTA (Check -> Confirm -> Install) from Studio or from GitHub releases ---
+
+// Shown once per start when the startup check finds a newer version for the selected channel
+static void render_update_prompt(const bsp_buttons_t *btn, const bsp_power_data_t *pwr, const matos_net_state_t *net,
+                                 const matos_mic_state_t *mic) {
+    gfx_clear(COL_BG);
+    draw_status_bar("UPDATE", pwr, net, mic);
+
+    gfx_fill_round_rect(8, 28, BSP_LCD_W - 16, 36, 10, COL_GREEN_DK);
+    gfx_draw_round_rect(8, 28, BSP_LCD_W - 16, 36, 10, COL_GREEN);
+    gfx_text_centered(35, "New version", COL_GREEN, 1);
+    gfx_text_centered(48, "available", COL_GREEN, 1);
+
+    gfx_fill_round_rect(8, 72, BSP_LCD_W - 16, 86, 10, COL_CARD);
+    gfx_draw_round_rect(8, 72, BSP_LCD_W - 16, 86, 10, COL_BORDER);
+    char v[20], line[24];
+    fit_ver(net->sw_latest_ver, 17, v, sizeof(v));
+    snprintf(line, sizeof(line), "v%.18s", v);
+    gfx_text_centered(84, line, COL_TEXT, 1);
+    fit_ver(MATOS_VERSION, 9, v, sizeof(v));
+    snprintf(line, sizeof(line), "Installed v%.9s", v);
+    gfx_text_centered(100, line, COL_MUTED, 1);
+    gfx_text_centered(122, "Would you like", COL_TEXT, 1);
+    gfx_text_centered(136, "to update?", COL_TEXT, 1);
+
+    gfx_text_centered(172, "Hold M5: Update", COL_SKY, 1);
+    gfx_text_centered(188, "Side: Skip", COL_MUTED, 1);
+    draw_footer("Update", "Skip", btn);
+    gfx_flush();
+}
 
 static void render_sw_update(const bsp_buttons_t *btn, const bsp_power_data_t *pwr,
                              const matos_net_state_t *net, const matos_mic_state_t *mic) {
@@ -2485,6 +2515,7 @@ static bool ui_state_pack(screen_t screen, int home_sel, int settings_sel, int s
     if (s == SCREEN_GAME_PLAY) s = SCREEN_GAMES;
     if (s == SCREEN_CLOCKIFY_SETTINGS) s = SCREEN_CLOCKIFY;
     if (s == SCREEN_SET_PAIR || s == SCREEN_SET_SW_UPDATE || s == SCREEN_SET_UPDATE_CHANNEL) s = SCREEN_SET_STUDIO;
+    if (s == SCREEN_UPDATE_PROMPT) s = SCREEN_HOME;
     if (s == SCREEN_POWEROFF_COUNTDOWN || s == SCREEN_OVERHEAT_SHUTDOWN) return false;
     *out = UI_STATE_VALID | ((uint32_t)s & 0x3F) | ((uint32_t)(home_sel & 0xF) << 6) |
            ((uint32_t)(settings_sel & 0xF) << 10) | ((uint32_t)(studio_sel & 0x7) << 14) |
@@ -2564,6 +2595,8 @@ void app_main(void) {
     uint8_t upd_ch_sel = 0;
     uint8_t pair_sel = 0; // paired Pairing screen: 0 = Pair, 1 = Unpair all
     bool unpair_confirm = false;
+    int boot_chk = 0; // update check on the first Wi-Fi connection: 0 = waiting, 1 = running, 2 = ask when possible, 3 = done
+    screen_t prompt_return = SCREEN_HOME;
     int radio_sel = 0;
     int display_sel = 0;
     int autooff_sel = 0;
@@ -3001,6 +3034,36 @@ void app_main(void) {
             last_render_hash = 0xFFFFFFFFu;
         }
 
+        // Update check once per start, as soon as Wi-Fi is connected for whatever reason (USB-C power, Clockify,
+        // Weather, ...): straight from GitHub, or the paired Studio in local development. Without Wi-Fi it never runs;
+        // a newer version for the selected channel is offered once.
+        if (boot_chk == 0 && net.connected && !net.ota_running && !net.sw_checking) {
+            matos_sw_check(MATOS_VERSION);
+            boot_chk = 1;
+        } else if (boot_chk == 1 && !net.sw_checking) {
+            boot_chk = (net.sw_checked && net.sw_update_avail) ? 2 : 3;
+        }
+        if (boot_chk == 2 && (!net.sw_update_avail || net.ota_running)) boot_chk = 3;
+        if (boot_chk == 2) {
+            // Never interrupt talking, the walkie-talkie, a game, pairing or the update screens themselves
+            bool busy = screen == SCREEN_MIC_PTT || screen == SCREEN_WALKIE || screen == SCREEN_GAME_PLAY ||
+                        screen == SCREEN_SET_PAIR || screen == SCREEN_SET_SW_UPDATE || screen == SCREEN_SET_UPDATE_CHANNEL ||
+                        screen == SCREEN_POWEROFF_COUNTDOWN || screen == SCREEN_OVERHEAT_SHUTDOWN;
+            if (!busy) {
+                boot_chk = 3;
+                prompt_return = screen;
+                screen = SCREEN_UPDATE_PROMPT;
+                if (screen_sleeping) {
+                    screen_sleeping = false;
+                    bsp_lcd_set_brightness(pcfg.display_brightness_pct);
+                    bsp_lcd_sleep(false);
+                }
+                last_wake_us = now_us;
+                last_render_hash = 0xFFFFFFFFu;
+                ESP_LOGI(TAG, "Startup check: v%s available, asking", net.sw_latest_ver);
+            }
+        }
+
         // MatOS 2-Button Navigation Standard:
         //   M5 (BtnA):   Short = Next      | Long = Enter / Confirm (Hold = Talk in Mic PTT)
         //   Side (BtnB): Short = Previous  | Long = Back / Escape (up one menu layer)
@@ -3364,6 +3427,17 @@ void app_main(void) {
                         screen = SCREEN_SET_STUDIO;
                         last_render_hash = 0xFFFFFFFFu;
                     }
+                }
+                break;
+
+            case SCREEN_UPDATE_PROMPT:
+                if (btn.a_long_press && !net.ota_running) {
+                    matos_sw_install();
+                    screen = SCREEN_SET_SW_UPDATE; // shows the download progress
+                    last_render_hash = 0xFFFFFFFFu;
+                } else if (btn.b_short_press || btn.b_long_press) {
+                    screen = prompt_return; // asks again after the next start
+                    last_render_hash = 0xFFFFFFFFu;
                 }
                 break;
 
@@ -3852,6 +3926,9 @@ void app_main(void) {
                         break;
                     case SCREEN_SET_SW_UPDATE:
                         render_sw_update(&btn, &pwr, &net, &mic);
+                        break;
+                    case SCREEN_UPDATE_PROMPT:
+                        render_update_prompt(&btn, &pwr, &net, &mic);
                         break;
                     case SCREEN_SET_UPDATE_CHANNEL:
                         render_update_channel(upd_ch_sel, &btn, &pwr, &net, &mic);
