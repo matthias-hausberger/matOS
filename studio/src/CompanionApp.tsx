@@ -1,5 +1,5 @@
 import { AlertTriangle, ExternalLink } from "lucide-react";
-import { bluetoothSupported, COMPANION_VERSION, serialSupported } from "./companion/env";
+import { bluetoothSupported, serialSupported } from "./companion/env";
 import { useCompanion } from "./companion/useCompanion";
 import { CompanionView } from "./components/CompanionView";
 import { ThemeToggle } from "./theme";
@@ -22,9 +22,6 @@ export default function CompanionApp() {
             }`}
           />
           <span className="text-sm font-bold text-fg truncate">MatOS Companion</span>
-          <span className="text-[11px] font-mono px-2 py-0.5 rounded-lg bg-surface text-fg-secondary border border-border-subtle">
-            v{COMPANION_VERSION}
-          </span>
           {c.ptt.ptt_active && (
             <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/35 animate-pulse">
               ● MIC LIVE
