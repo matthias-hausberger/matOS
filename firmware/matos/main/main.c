@@ -26,7 +26,7 @@
 #include "matos_weather.h"
 #include "matos_wifi_ota.h"
 
-#define MATOS_VERSION "0.11.2"
+#define MATOS_VERSION "0.11.3-beta.1"
 
 static const char *TAG = "MatOS";
 
@@ -990,8 +990,14 @@ static void render_sw_update(const bsp_buttons_t *btn, const bsp_power_data_t *p
         gfx_text(15, 36, sbuf, COL_TEXT, 1);
         gfx_text(15, 51, net->connected ? "WIFI CONNECTED" : (net->connecting ? "SEARCHING WIFI" : "WIFI OFFLINE"),
                  net->connected ? COL_GREEN : (net->connecting ? COL_ORANGE : COL_RED), 1);
-        gfx_text(15, 66, net->connected ? net->ip : (companion_ble ? "BLE Link Ready" : net->ip),
-                 net->connected ? COL_SKY : (companion_ble ? COL_SKY : COL_MUTED), 1);
+        if (!net->connected && net->wifi_err[0]) {
+            char ebuf[19];
+            snprintf(ebuf, sizeof(ebuf), "%.17s", net->wifi_err);
+            gfx_text(15, 66, ebuf, COL_RED, 1);
+        } else {
+            gfx_text(15, 66, net->connected ? net->ip : (companion_ble ? "BLE Link Ready" : net->ip),
+                     net->connected ? COL_SKY : (companion_ble ? COL_SKY : COL_MUTED), 1);
+        }
     }
 
     char part[32];
@@ -1087,7 +1093,15 @@ static void render_update_channel(uint8_t ch, const bsp_buttons_t *btn, const bs
         gfx_text(21, y + 22, subs[i], active ? cols[i] : COL_DIM, 1);
         if (active) gfx_text(BSP_LCD_W - 25, y + 15, "ON", cols[i], 1);
     }
-    gfx_text_centered(178, "Saved on change", COL_DIM, 1);
+    char st[22];
+    if (net->sw_checking) {
+        snprintf(st, sizeof(st), "%.20s", net->sw_status);
+    } else if (net->sw_checked) {
+        snprintf(st, sizeof(st), net->sw_update_avail ? "New: v%.14s" : "Up to date", net->sw_latest_ver);
+    } else {
+        snprintf(st, sizeof(st), "%.20s", net->sw_status[0] ? net->sw_status : "Saved on change");
+    }
+    gfx_text_centered(178, st, net->sw_update_avail ? COL_GREEN : COL_DIM, 1);
     draw_footer("Next", "Prev/Back", btn);
     gfx_flush();
 }
@@ -2478,7 +2492,7 @@ void app_main(void) {
     float carousel_pos = 0.0f;
     int settings_sel = 0;
     int studio_sel = 0;
-    uint8_t upd_ch_sel = 0, upd_ch_entry = 0;
+    uint8_t upd_ch_sel = 0;
     int radio_sel = 0;
     int display_sel = 0;
     int autooff_sel = 0;
@@ -3273,9 +3287,8 @@ void app_main(void) {
                     matos_sw_install();
                     last_render_hash = 0xFFFFFFFFu;
                 }
-                if (btn.b_short_press && !net.ota_running && !net.sw_checking) {
+                if (btn.b_short_press && !net.ota_running) {
                     upd_ch_sel = matos_config_get_update_channel();
-                    upd_ch_entry = upd_ch_sel;
                     screen = SCREEN_SET_UPDATE_CHANNEL;
                     last_render_hash = 0xFFFFFFFFu;
                 }
@@ -3294,12 +3307,12 @@ void app_main(void) {
                 if (btn.a_short_press || btn.b_short_press) {
                     upd_ch_sel = (uint8_t)((upd_ch_sel + (btn.a_short_press ? 1 : 2)) % 3);
                     matos_config_set_update_channel(upd_ch_sel);
+                    // A different channel may need a different build: check it right away (restarts a running check)
+                    matos_sw_check(MATOS_VERSION);
                     last_render_hash = 0xFFFFFFFFu;
                 }
                 if (btn.b_long_press) {
                     screen = SCREEN_SET_SW_UPDATE;
-                    // A different channel may need a different build: check again right away
-                    if (upd_ch_sel != upd_ch_entry) matos_sw_check(MATOS_VERSION);
                     last_render_hash = 0xFFFFFFFFu;
                 }
                 break;
@@ -3690,9 +3703,9 @@ void app_main(void) {
                 h ^= (uint32_t)pair.paired * 19u + (uint32_t)pair.pairing * 37u + (uint32_t)pair.studio_seen * 53u
                    + (uint32_t)pair.code[0] * 11u + (uint32_t)pair.code[3] * 29u + (uint32_t)pair.studio_host[0] * 17u
                    + (uint32_t)mic.ble_connected * 71u + (uint32_t)mic.last_ble_msg[0] * 13u;
-            } else if (screen == SCREEN_SET_UPDATE_CHANNEL) {
-                h ^= (uint32_t)upd_ch_sel * 41u;
-            } else if (screen == SCREEN_SET_SW_UPDATE) {
+            } else if (screen == SCREEN_SET_SW_UPDATE || screen == SCREEN_SET_UPDATE_CHANNEL) {
+                h ^= (uint32_t)upd_ch_sel * 41u + (uint32_t)screen * 7u;
+                for (const char *p = net.wifi_err; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
                 uint32_t sh = 2166136261u;
                 for (const char *p = net.ota_status; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;
                 for (const char *p = net.ota_detail; *p; p++) sh = (sh ^ (uint8_t)*p) * 16777619u;

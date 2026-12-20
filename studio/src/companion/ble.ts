@@ -171,7 +171,9 @@ export class BleLink {
     this.configWaiter = null;
     this.ctrlRx = "";
     this.proxyRx = "";
-    this.set({ status, version: null, canReadConfig: false, hasOta: false, hasWalkie: false, error });
+    // While reconnecting it is still the same stick: keep its version so the page does not flash "no firmware"
+    const version = status === "reconnecting" ? this.snapshot.version : null;
+    this.set({ status, version, canReadConfig: false, hasOta: false, hasWalkie: false, error });
   }
 
   private async attach(device: BluetoothDevice) {

@@ -206,16 +206,19 @@ class DeviceRegistry:
             return
 
         # 2. Normal discovery beacon. Paired sticks send a fingerprint of their token (MatOS <= 0.10.96: the token itself).
+        # MatOS 0.11.3+ also sends "token_hashes": the other Companions paired with the same stick (e.g. the web app).
         token = str(payload.get("token") or "")
         token_hash = str(payload.get("token_hash") or "")
+        hashes = [token_hash] + [h for h in str(payload.get("token_hashes") or "").split(",") if h]
         has_token = bool(token or token_hash)
         paired_rec = self._paired.get(dev_id)
         stored = str(paired_rec.get("token") or "") if paired_rec else ""
+        stored_fp = _token_fingerprint(stored).encode() if stored else b""
         is_paired = bool(
             stored
             and (
                 (token and hmac.compare_digest(stored.encode(), token.encode()))
-                or (token_hash and hmac.compare_digest(_token_fingerprint(stored).encode(), token_hash.encode()))
+                or any(h and hmac.compare_digest(stored_fp, h.encode()) for h in hashes)
             )
         )
 

@@ -133,10 +133,9 @@ export function buildPushPayload(
 
 const clampInt = (v: unknown, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.trunc(Number(v))));
 
-/** Maps the stick's config JSON onto DeviceConfig. Secrets the stick hides (e.g. Wi-Fi passwords) come from `base`. */
+/** Maps the stick's config JSON onto DeviceConfig. Bluetooth and USB-C reads include the Wi-Fi passwords, so they are shown as stored on the stick. */
 export function normalizePulledConfig(raw: Record<string, unknown>, base: DeviceConfig): DeviceConfig {
   const out: DeviceConfig = { ...base };
-  const knownPw = new Map((base.wifi_networks || []).map((w) => [w.ssid, w.password]));
 
   const wl = raw.wifi_list;
   if (typeof wl === "string" && wl.trim().startsWith("[")) {
@@ -145,8 +144,7 @@ export function normalizePulledConfig(raw: Record<string, unknown>, base: Device
       const nets = parsed
         .map((w) => {
           const ssid = String(w?.ssid ?? "").trim();
-          const pw = String(w?.password ?? "");
-          return { ssid, password: pw || knownPw.get(ssid) || "" };
+          return { ssid, password: String(w?.password ?? "") };
         })
         .filter((w) => w.ssid)
         .slice(0, 6);
@@ -158,7 +156,7 @@ export function normalizePulledConfig(raw: Record<string, unknown>, base: Device
     }
   } else if (typeof raw.wifi_ssid === "string") {
     const ssid = raw.wifi_ssid.trim();
-    const pw = String(raw.wifi_password || knownPw.get(ssid) || "");
+    const pw = String(raw.wifi_password ?? "");
     out.wifi_ssid = ssid;
     out.wifi_password = pw;
     out.wifi_networks = ssid ? [{ ssid, password: pw }] : [];

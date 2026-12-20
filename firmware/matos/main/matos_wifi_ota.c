@@ -112,24 +112,20 @@ static void apply_studio_info(const char *token, const char *studio_name, const 
         cfg->studio_name[sizeof(cfg->studio_name) - 1] = '\0';
     }
     bool lan_host = host && strlen(host) > 0;
+    // Companion without a LAN host (web app over Bluetooth / USB): keep a Studio paired earlier (its token stays valid),
+    // otherwise there is no Wi-Fi audio target and Push-to-Talk streams over Bluetooth.
+    bool to_ble_mic = !lan_host && strlen(cfg->companion_host) == 0;
     if (lan_host) {
         strncpy(cfg->companion_host, host, sizeof(cfg->companion_host) - 1);
         cfg->companion_host[sizeof(cfg->companion_host) - 1] = '\0';
-    }
-    cfg->companion_port = (port > 0) ? (uint16_t)port : 8765;
-    cfg->companion_audio_port = (audio_port > 0) ? (uint16_t)audio_port : 8766;
-    if (lan_host) {
+        cfg->companion_port = (port > 0) ? (uint16_t)port : 8765;
+        cfg->companion_audio_port = (audio_port > 0) ? (uint16_t)audio_port : 8766;
         snprintf(cfg->ota_url, sizeof(cfg->ota_url), "http://%.48s:%u/api/ota/matos.bin",
                  cfg->companion_host, (unsigned)cfg->companion_port);
-    } else {
-        // Companion without a LAN host (web app over Bluetooth / USB): no Studio on this network, so no LAN OTA URL
-        // and no Wi-Fi UDP audio target. Push-to-Talk streams over Bluetooth.
-        cfg->companion_host[0] = '\0';
-        cfg->ota_url[0] = '\0';
-        cfg->mic_mode = 1;
     }
+    if (to_ble_mic) cfg->mic_mode = 1;
     matos_config_save(cfg);
-    if (!lan_host) matos_mic_set_mode(MIC_MODE_BLE);
+    if (to_ble_mic) matos_mic_set_mode(MIC_MODE_BLE);
     s_pair.pairing = false;
     s_pair.paired = strlen(cfg->pair_token) > 0;
     s_pair.studio_seen = true;
@@ -305,7 +301,7 @@ static void handle_studio_udp_packet(int sock, const struct sockaddr_in *from, c
         matos_config_t *cfg = calloc(1, sizeof(matos_config_t));
         if (cfg) {
             matos_config_get(cfg);
-            bool ok_sync = (strlen(cfg->pair_token) > 0 && strcmp(cfg->pair_token, tok) == 0);
+            bool ok_sync = matos_config_pair_token_ok(tok);
             free(cfg);
             if (ok_sync) {
                 s_last_studio_wifi_us = esp_timer_get_time();
@@ -317,7 +313,7 @@ static void handle_studio_udp_packet(int sock, const struct sockaddr_in *from, c
         matos_config_t *cfg = calloc(1, sizeof(matos_config_t));
         if (cfg) {
             matos_config_get(cfg);
-            bool ok_unpair = (strlen(cfg->pair_token) > 0 && strcmp(cfg->pair_token, tok) == 0);
+            bool ok_unpair = matos_config_pair_token_ok(tok);
             free(cfg);
             if (ok_unpair) {
                 s_pend_studio.kind = 2;
@@ -348,7 +344,7 @@ static void discovery_beacon_task(void *arg) {
 
     // Heap-allocate config & IO buffers so beacon task stack stays tiny & never overflows!
     matos_config_t *cfg = calloc(1, sizeof(matos_config_t));
-    char *msg = calloc(1, 384);
+    char *msg = calloc(1, 512);
     char *rx = calloc(1, 512);
     if (!cfg || !msg || !rx) {
         free(cfg);
@@ -381,7 +377,7 @@ static void discovery_beacon_task(void *arg) {
                     if (s_pair.pairing) {
                         // Do NOT broadcast the 4-digit code over LAN — only the person holding the stick can read it!
                         n = snprintf(
-                            msg, 384,
+                            msg, 512,
                             "{\"cmd\":\"pair_request\",\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\",\"ip\":\"%s\"}",
                             dev_id, dev_id, fw_ver, s_net.ip
                         );
@@ -390,13 +386,26 @@ static void discovery_beacon_task(void *arg) {
                         bsp_read_power(&pwr);
                         char tok_fp[17];
                         pair_token_fingerprint(cfg->pair_token, tok_fp);
+                        // Fingerprints of the other paired Companions' tokens, so each Studio still recognizes the stick
+                        char old_fps[3 * 17 + 1] = "";
+                        {
+                            char olds[sizeof(cfg->pair_tokens_old)];
+                            snprintf(olds, sizeof(olds), "%s", cfg->pair_tokens_old);
+                            int k = 0;
+                            for (char *sv = NULL, *t = strtok_r(olds, ",", &sv); t && k < 3; t = strtok_r(NULL, ",", &sv), k++) {
+                                char fp[17];
+                                pair_token_fingerprint(t, fp);
+                                if (k) strcat(old_fps, ",");
+                                strcat(old_fps, fp);
+                            }
+                        }
                         n = snprintf(
-                            msg, 384,
-                            "{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\",\"battery_pct\":%d,\"usb\":%s,\"token_hash\":\"%s\",\"studio_host\":\"%s\"}",
+                            msg, 512,
+                            "{\"id\":\"%s\",\"name\":\"%s\",\"version\":\"%s\",\"ip\":\"%s\",\"ssid\":\"%s\",\"battery_pct\":%d,\"usb\":%s,\"token_hash\":\"%s\",\"token_hashes\":\"%s\",\"studio_host\":\"%s\"}",
                             dev_id, dev_id, fw_ver, s_net.ip, s_net.ssid,
                             pwr.ok ? pwr.battery_pct : 0,
                             pwr.usb_connected ? "true" : "false",
-                            tok_fp, cfg->companion_host
+                            tok_fp, old_fps, cfg->companion_host
                         );
                     }
                     if (n > 0) {
@@ -507,7 +516,11 @@ static void apply_current_wifi_cred(void) {
     strncpy((char *)wifi_cfg.sta.ssid, c->ssid, sizeof(wifi_cfg.sta.ssid) - 1);
     strncpy((char *)wifi_cfg.sta.password, c->password, sizeof(wifi_cfg.sta.password) - 1);
     wifi_cfg.sta.threshold.authmode = strlen(c->password) ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-    wifi_cfg.sta.scan_method = WIFI_FAST_SCAN;
+    // WPA2/WPA3 transition networks (e.g. mesh routers) need PMF and SAE support
+    wifi_cfg.sta.pmf_cfg.capable = true;
+    wifi_cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    // Scan every channel and join the strongest access point of a mesh, not the first one heard
+    wifi_cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     wifi_cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     strncpy(s_net.ssid, c->ssid, sizeof(s_net.ssid) - 1);
     s_net.ssid[sizeof(s_net.ssid) - 1] = '\0';
@@ -550,6 +563,33 @@ static void load_wifi_creds(const matos_config_t *cfg) {
 
 static volatile bool s_wifi_just_connected = false;
 static volatile int64_t s_wifi_reconnect_at_us = 0;
+static volatile uint8_t s_wifi_last_reason = 0; // set in sys_evt, logged from the main loop
+static volatile bool s_wifi_reason_pending = false;
+static int s_wifi_fail_count = 0;               // failed joins since the last matos_wifi_request()
+#define WIFI_MAX_ROUNDS 3                       // tries per saved network before the radio gives up
+
+static const char *wifi_reason_text(uint8_t r) {
+    switch (r) {
+        case WIFI_REASON_NO_AP_FOUND:
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+            return "Network not found";
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+            return "Unsupported security";
+        case WIFI_REASON_AUTH_FAIL:
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_MIC_FAILURE:
+            return "Wrong password?";
+        case WIFI_REASON_ASSOC_FAIL:
+        case WIFI_REASON_CONNECTION_FAIL:
+        case WIFI_REASON_AUTH_EXPIRE:
+        case WIFI_REASON_BEACON_TIMEOUT:
+            return "Weak signal";
+        default:
+            return "Connect failed";
+    }
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
     // Keep sys_evt handler ultra-lightweight (<200 B stack, zero blocking calls or task creation!)
@@ -559,6 +599,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             esp_wifi_connect();
         }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        s_wifi_last_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
+        s_wifi_reason_pending = true;
         s_net.connected = false;
         strcpy(s_net.ip, "0.0.0.0");
         if (s_net.active) {
@@ -575,7 +617,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_subnet_bcast = event->ip_info.ip.addr | ~event->ip_info.netmask.addr;
         s_net.connected = true;
         s_net.connecting = false;
+        s_net.wifi_err[0] = '\0';
         s_wifi_reconnect_at_us = 0;
+        s_wifi_fail_count = 0;
         s_wifi_just_connected = true;
     }
 }
@@ -711,6 +755,8 @@ void matos_wifi_request(void) {
     s_net.active = true;
     s_net.connecting = true;
     s_net.connected = false;
+    s_net.wifi_err[0] = '\0';
+    s_wifi_fail_count = 0;
     s_wifi_reconnect_at_us = 0;
     apply_current_wifi_cred();
     esp_err_t err = esp_wifi_start();
@@ -785,6 +831,8 @@ void matos_wifi_poll_pending(void) {
         s_pend_wifi_reload = false;
         s_wifi_reconnect_at_us = 0;
         s_last_studio_wifi_us = 0;
+        s_wifi_fail_count = 0;
+        s_net.wifi_err[0] = '\0';
 
         matos_config_t *cfg = calloc(1, sizeof(matos_config_t));
         if (cfg) {
@@ -919,7 +967,35 @@ void matos_wifi_poll_pending(void) {
         return;
     }
 
-    // 3. Throttled Wi-Fi reconnect on disconnect (2s backoff, safe on app_main() stack)
+    // 3. Why the last join failed; after WIFI_MAX_ROUNDS rounds over all saved networks give up and power the radio
+    //    down: endless retries keep the shared 2.4 GHz radio busy and make Bluetooth drop.
+    if (s_wifi_reason_pending) {
+        s_wifi_reason_pending = false;
+        uint8_t r = s_wifi_last_reason;
+        // *_LEAVE / STA_LEAVING come from our own disconnect (list reload, network switch), not a failed join
+        bool self_left = (r == WIFI_REASON_AUTH_LEAVE || r == WIFI_REASON_ASSOC_LEAVE || r == WIFI_REASON_STA_LEAVING);
+        if (s_net.active && !s_net.connected && s_wifi_count > 0 && !self_left) {
+            s_wifi_fail_count++;
+            snprintf(s_net.wifi_err, sizeof(s_net.wifi_err), "%s", wifi_reason_text(r));
+            ESP_LOGW(TAG, "Wi-Fi '%s' failed: reason %u (%s), attempt %d/%d", s_net.ssid, (unsigned)r,
+                     s_net.wifi_err, s_wifi_fail_count, WIFI_MAX_ROUNDS * s_wifi_count);
+            if (s_wifi_fail_count >= WIFI_MAX_ROUNDS * s_wifi_count && !s_net.ota_running) {
+                ESP_LOGW(TAG, "Wi-Fi: giving up for now (%s)", s_net.wifi_err);
+                s_net.active = false;
+                s_net.connecting = false;
+                s_wifi_reconnect_at_us = 0;
+                esp_wifi_disconnect();
+                esp_wifi_stop();
+                return;
+            }
+            // Leave the radio to Bluetooth for longer while a Companion is connected
+            if (s_wifi_reconnect_at_us > 0 && matos_ble_is_connected()) {
+                s_wifi_reconnect_at_us = esp_timer_get_time() + 5000000LL;
+            }
+        }
+    }
+
+    // 4. Throttled Wi-Fi reconnect on disconnect (2s backoff, safe on app_main() stack)
     if (s_wifi_reconnect_at_us > 0 && esp_timer_get_time() >= s_wifi_reconnect_at_us) {
         s_wifi_reconnect_at_us = 0;
         if (s_net.active && !s_net.connected && !s_wifi_sim_blocked && !s_wifi_user_disabled && s_wifi_count > 0) {
@@ -1059,9 +1135,14 @@ bool matos_studio_wifi_reachable(void) {
 #define GH_HTTP_TX_BUF 4096
 
 static char s_sw_cur_ver[24] = "0.0.0";
+// Bumped by every matos_sw_check(): a running check that sees a newer generation stops and the worker starts over
+static volatile uint32_t s_sw_gen = 0;
+static uint32_t s_sw_run_gen = 0;
+#define SW_STALE() (s_sw_run_gen != s_sw_gen)
 static char s_sw_ota_url[256] = ""; // https:// image of the version found by the last check (GitHub), if any
 
 static void sw_status(const char *msg) {
+    if (SW_STALE()) return;
     snprintf(s_net.sw_status, sizeof(s_net.sw_status), "%s", msg);
 }
 
@@ -1135,9 +1216,19 @@ static bool sw_wifi_up(void) {
         sw_status("Set Wi-Fi first!");
         return false;
     }
-    for (int i = 0; i < 75 && !s_net.connected; i++) vTaskDelay(pdMS_TO_TICKS(200));
+    // Until connected, the radio gave up (s_net.active drops after a few failed rounds) or 25 s passed
+    for (int i = 0; i < 125 && !s_net.connected && s_net.active && !SW_STALE(); i++) {
+        if (s_net.wifi_err[0]) {
+            char msg[32];
+            snprintf(msg, sizeof(msg), "Wi-Fi: %.22s", s_net.wifi_err);
+            sw_status(msg);
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
     if (!s_net.connected) {
-        sw_status("Wi-Fi not found");
+        char msg[32];
+        snprintf(msg, sizeof(msg), "Wi-Fi: %.22s", s_net.wifi_err[0] ? s_net.wifi_err : "not found");
+        sw_status(msg);
         return false;
     }
     return true;
@@ -1160,6 +1251,10 @@ static bool sw_companion_check(const matos_config_t *cfg, const char *host, uint
     free(resp);
     ESP_LOGI(TAG, "Software Update check %s -> %d", url, status);
     if (!root) return false;
+    if (SW_STALE()) {
+        cJSON_Delete(root);
+        return true;
+    }
 
     cJSON *j_lv = cJSON_GetObjectItem(root, "latest_version");
     cJSON *j_vc = cJSON_GetObjectItem(root, "version_changed");
@@ -1228,18 +1323,27 @@ static void sw_github_check(uint8_t ch) {
         .user_data = &b,
     };
     int status = -1;
-    esp_http_client_handle_t c = esp_http_client_init(&hc);
-    if (c) {
+    // The first TLS session right after joining Wi-Fi often dies mid-handshake: retry transport errors
+    for (int attempt = 1; attempt <= 3 && status < 0 && !SW_STALE(); attempt++) {
+        if (attempt > 1) vTaskDelay(pdMS_TO_TICKS(1000));
+        b.len = 0;
+        b.buf[0] = '\0';
+        esp_http_client_handle_t c = esp_http_client_init(&hc);
+        if (!c) break;
         esp_http_client_set_header(c, "Accept", "application/vnd.github+json");
         esp_http_client_set_header(c, "User-Agent", "MatOS");
         esp_err_t err = esp_http_client_perform(c);
         status = (err == ESP_OK) ? esp_http_client_get_status_code(c) : -1;
-        if (err != ESP_OK) ESP_LOGW(TAG, "GitHub release list failed: %s", esp_err_to_name(err));
+        if (err != ESP_OK) ESP_LOGW(TAG, "GitHub release list failed (attempt %d/3): %s", attempt, esp_err_to_name(err));
         esp_http_client_cleanup(c);
     }
     matos_wifi_touch_demand();
     ESP_LOGI(TAG, "GitHub releases -> %d (%d B)", status, b.len);
 
+    if (SW_STALE()) {
+        free(b.buf);
+        return;
+    }
     if (status == 200) {
         char best[24] = "";
         for (const char *p = strstr(b.buf, "\"tag_name\""); p; p = strstr(p + 1, "\"tag_name\"")) {
@@ -1307,7 +1411,8 @@ static void sw_check_run(void) {
         sw_github_check(cfg->update_channel);
     }
     free(cfg);
-    s_net.sw_checking = false;
+    // A newer check was requested meanwhile: the worker runs again and that run reports
+    if (!SW_STALE()) s_net.sw_checking = false;
 }
 
 // Persistent worker for the check with its stack in PSRAM and its TCB in .bss: internal RAM is nearly exhausted
@@ -1320,12 +1425,14 @@ static void sw_check_worker(void *arg) {
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        s_sw_run_gen = s_sw_gen;
         sw_check_run();
     }
 }
 
 void matos_sw_check(const char *current_version) {
-    if (s_net.ota_running || s_net.sw_checking) return;
+    if (s_net.ota_running) return;
+    s_sw_gen++; // a check that is still running stops and this one starts right after it
     snprintf(s_sw_cur_ver, sizeof(s_sw_cur_ver), "%s", current_version ? current_version : "0.0.0");
     // Show feedback immediately (before the task is scheduled) and surface task-creation failures
     s_net.sw_checking = true;

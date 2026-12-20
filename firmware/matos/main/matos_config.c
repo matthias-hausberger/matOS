@@ -193,6 +193,7 @@ void matos_config_init(void) {
         if (nvs_get_u16(h, "comp_aud", &p) == ESP_OK && p > 0) s_cfg.companion_audio_port = p;
         load_nvs_str(h, "ota_url", s_cfg.ota_url, sizeof(s_cfg.ota_url));
         load_nvs_str(h, "pair_tok", s_cfg.pair_token, sizeof(s_cfg.pair_token));
+        load_nvs_str(h, "pair_old", s_cfg.pair_tokens_old, sizeof(s_cfg.pair_tokens_old));
         load_nvs_str(h, "stu_nam", s_cfg.studio_name, sizeof(s_cfg.studio_name));
         uint8_t mm = 0;
         if (nvs_get_u8(h, "mic_mode", &mm) == ESP_OK) s_cfg.mic_mode = (mm == 1) ? 1 : 0;
@@ -518,9 +519,38 @@ uint16_t matos_config_get_enabled_apps(void) {
     return mask;
 }
 
+// Several Companions (e.g. the web app and local development) can be paired at once: a new pairing token becomes the
+// current one and the previous one moves to pair_tokens_old (max 3 kept). An empty token unpairs all of them.
+static void rotate_pair_tokens_locked(const char *prev_tok, const char *prev_old) {
+    if (!s_cfg.pair_token[0]) {
+        s_cfg.pair_tokens_old[0] = '\0';
+        return;
+    }
+    if (strcmp(prev_tok, s_cfg.pair_token) == 0) {
+        snprintf(s_cfg.pair_tokens_old, sizeof(s_cfg.pair_tokens_old), "%s", prev_old);
+        return;
+    }
+    char list[sizeof(s_cfg.pair_tokens_old)] = "";
+    int kept = 0;
+    char src[sizeof(s_cfg.pair_tokens_old) + sizeof(s_cfg.pair_token) + 2];
+    snprintf(src, sizeof(src), "%s,%s", prev_tok, prev_old);
+    for (char *save = NULL, *t = strtok_r(src, ",", &save); t && kept < 3; t = strtok_r(NULL, ",", &save)) {
+        if (!*t || strcmp(t, s_cfg.pair_token) == 0 || strstr(list, t)) continue;
+        if (strlen(list) + strlen(t) + 2 > sizeof(list)) break;
+        if (kept++) strcat(list, ",");
+        strcat(list, t);
+    }
+    snprintf(s_cfg.pair_tokens_old, sizeof(s_cfg.pair_tokens_old), "%s", list);
+}
+
 static esp_err_t config_save_impl(const matos_config_t *cfg) {
     if (s_cfg_mu) xSemaphoreTake(s_cfg_mu, portMAX_DELAY);
+    char prev_tok[sizeof(s_cfg.pair_token)];
+    char prev_old[sizeof(s_cfg.pair_tokens_old)];
+    snprintf(prev_tok, sizeof(prev_tok), "%s", s_cfg.pair_token);
+    snprintf(prev_old, sizeof(prev_old), "%s", s_cfg.pair_tokens_old);
     s_cfg = *cfg;
+    rotate_pair_tokens_locked(prev_tok, prev_old);
     if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
 
     matos_config_t *snap = calloc(1, sizeof(matos_config_t));
@@ -544,6 +574,7 @@ static esp_err_t config_save_impl(const matos_config_t *cfg) {
     nvs_set_u16(h, "comp_aud", snap->companion_audio_port);
     nvs_set_str(h, "ota_url", snap->ota_url);
     nvs_set_str(h, "pair_tok", snap->pair_token);
+    nvs_set_str(h, "pair_old", snap->pair_tokens_old);
     nvs_set_str(h, "stu_nam", snap->studio_name);
     nvs_set_str(h, "clk_key", snap->clockify_api_key);
     nvs_set_str(h, "clk_ws", snap->clockify_workspace_id);
@@ -725,10 +756,22 @@ char *matos_config_build_json(bool full) {
     return build_config_json(full);
 }
 
+static bool pair_token_ok_locked(const char *token) {
+    if (!token || !token[0] || !s_cfg.pair_token[0]) return false;
+    if (strcmp(token, s_cfg.pair_token) == 0) return true;
+    size_t n = strlen(token);
+    for (const char *p = s_cfg.pair_tokens_old; *p;) {
+        size_t len = strcspn(p, ",");
+        if (len == n && strncmp(p, token, n) == 0) return true;
+        p += len;
+        if (*p == ',') p++;
+    }
+    return false;
+}
+
 bool matos_config_pair_token_ok(const char *token) {
-    if (!token) return false;
     if (s_cfg_mu) xSemaphoreTake(s_cfg_mu, portMAX_DELAY);
-    bool ok = strlen(s_cfg.pair_token) > 0 && strcmp(token, s_cfg.pair_token) == 0;
+    bool ok = pair_token_ok_locked(token);
     if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
     return ok;
 }
@@ -766,7 +809,7 @@ static esp_err_t handle_get_config(httpd_req_t *req) {
     char tok[48] = {0};
     if (httpd_req_get_hdr_value_str(req, "X-Pair-Token", tok, sizeof(tok)) == ESP_OK) {
         if (s_cfg_mu) xSemaphoreTake(s_cfg_mu, portMAX_DELAY);
-        authed = (strlen(s_cfg.pair_token) > 0 && strcmp(tok, s_cfg.pair_token) == 0);
+        authed = pair_token_ok_locked(tok);
         if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
     }
     if (!authed) {
@@ -780,6 +823,60 @@ static esp_err_t handle_get_config(httpd_req_t *req) {
     httpd_resp_sendstr(req, json ? json : "{}");
     free(json);
     return ESP_OK;
+}
+
+// Unauthenticated reads hide Wi-Fi passwords, so a client may echo a saved network back with an empty password.
+// An empty password for an SSID the stick already knows keeps the stored password instead of wiping it.
+static bool saved_wifi_password(const matos_config_t *cfg, const char *ssid, char *out, size_t out_sz) {
+    if (!ssid || !ssid[0]) return false;
+    bool found = false;
+    cJSON *arr = (strlen(cfg->wifi_list) > 2) ? cJSON_Parse(cfg->wifi_list) : NULL;
+    if (arr && cJSON_IsArray(arr)) {
+        const cJSON *it;
+        cJSON_ArrayForEach(it, arr) {
+            const cJSON *s = cJSON_GetObjectItem(it, "ssid");
+            const cJSON *p = cJSON_GetObjectItem(it, "password");
+            if (cJSON_IsString(s) && strcmp(s->valuestring, ssid) == 0 && cJSON_IsString(p) && p->valuestring[0]) {
+                copy_str(out, out_sz, p->valuestring);
+                found = true;
+                break;
+            }
+        }
+    }
+    if (arr) cJSON_Delete(arr);
+    if (!found && strcmp(cfg->wifi_ssid, ssid) == 0 && cfg->wifi_password[0]) {
+        copy_str(out, out_sz, cfg->wifi_password);
+        found = true;
+    }
+    return found;
+}
+
+static void merge_wifi_list(const matos_config_t *cur, const char *incoming, char *out, size_t out_sz) {
+    copy_str(out, out_sz, incoming);
+    cJSON *arr = cJSON_Parse(incoming);
+    if (!arr || !cJSON_IsArray(arr)) {
+        if (arr) cJSON_Delete(arr);
+        return;
+    }
+    bool changed = false;
+    cJSON *it;
+    cJSON_ArrayForEach(it, arr) {
+        const cJSON *s = cJSON_GetObjectItem(it, "ssid");
+        const cJSON *p = cJSON_GetObjectItem(it, "password");
+        char pw[65];
+        if (cJSON_IsString(s) && !(cJSON_IsString(p) && p->valuestring[0]) &&
+            saved_wifi_password(cur, s->valuestring, pw, sizeof(pw))) {
+            cJSON_DeleteItemFromObject(it, "password");
+            cJSON_AddStringToObject(it, "password", pw);
+            changed = true;
+        }
+    }
+    if (changed) {
+        char *merged = cJSON_PrintUnformatted(arr);
+        if (merged && strlen(merged) < out_sz) copy_str(out, out_sz, merged);
+        free(merged);
+    }
+    cJSON_Delete(arr);
 }
 
 bool matos_config_apply_json(const char *json_str, bool trusted_local) {
@@ -825,7 +922,7 @@ bool matos_config_apply_json(const char *json_str, bool trusted_local) {
             }
         } else {
             const cJSON *j_tok = cJSON_GetObjectItem(root, "pair_token");
-            if (!j_tok || !cJSON_IsString(j_tok) || strcmp(j_tok->valuestring, s_cfg.pair_token) != 0) {
+            if (!j_tok || !cJSON_IsString(j_tok) || !matos_config_pair_token_ok(j_tok->valuestring)) {
                 ESP_LOGW(TAG, "Rejected unauthorized wireless config write (missing/invalid pair_token)");
                 cJSON_Delete(root);
                 return false;
@@ -906,11 +1003,22 @@ bool matos_config_apply_json(const char *json_str, bool trusted_local) {
     if (!j_pass) j_pass = cJSON_GetObjectItem(root, "pass");
 
     if (wifi_replace || (j_wlist && cJSON_IsString(j_wlist))) {
+        char pass[65] = {0};
+        if (j_pass && cJSON_IsString(j_pass)) {
+            copy_str(pass, sizeof(pass), j_pass->valuestring);
+            const char *ssid = (j_ssid && cJSON_IsString(j_ssid)) ? j_ssid->valuestring : updated->wifi_ssid;
+            if (!pass[0]) saved_wifi_password(updated, ssid, pass, sizeof(pass));
+        }
         if (j_wlist && cJSON_IsString(j_wlist)) {
-            if (strcmp(j_wlist->valuestring, updated->wifi_list) != 0) {
-                has_wifi_list_replace = true;
+            char *list = calloc(1, sizeof(updated->wifi_list));
+            if (list) {
+                merge_wifi_list(updated, j_wlist->valuestring, list, sizeof(updated->wifi_list));
+                if (strcmp(list, updated->wifi_list) != 0) {
+                    has_wifi_list_replace = true;
+                }
+                copy_str(updated->wifi_list, sizeof(updated->wifi_list), list);
+                free(list);
             }
-            copy_str(updated->wifi_list, sizeof(updated->wifi_list), j_wlist->valuestring);
         }
         if (j_ssid && cJSON_IsString(j_ssid)) {
             if (strcmp(j_ssid->valuestring, updated->wifi_ssid) != 0) {
@@ -919,20 +1027,20 @@ bool matos_config_apply_json(const char *json_str, bool trusted_local) {
             copy_str(updated->wifi_ssid, sizeof(updated->wifi_ssid), j_ssid->valuestring);
         }
         if (j_pass && cJSON_IsString(j_pass)) {
-            if (strcmp(j_pass->valuestring, updated->wifi_password) != 0) {
+            if (strcmp(pass, updated->wifi_password) != 0) {
                 has_wifi_list_replace = true;
             }
-            copy_str(updated->wifi_password, sizeof(updated->wifi_password), j_pass->valuestring);
+            copy_str(updated->wifi_password, sizeof(updated->wifi_password), pass);
         }
         if (force_wifi) {
             has_wifi_list_replace = true;
         }
     } else if (j_ssid && cJSON_IsString(j_ssid) && strlen(j_ssid->valuestring) > 0) {
         copy_str(new_wifi_ssid, sizeof(new_wifi_ssid), j_ssid->valuestring);
-        if (j_pass && cJSON_IsString(j_pass)) {
+        if (j_pass && cJSON_IsString(j_pass) && j_pass->valuestring[0]) {
             copy_str(new_wifi_pass, sizeof(new_wifi_pass), j_pass->valuestring);
-        } else {
-            copy_str(new_wifi_pass, sizeof(new_wifi_pass), updated->wifi_password);
+        } else if (!saved_wifi_password(updated, new_wifi_ssid, new_wifi_pass, sizeof(new_wifi_pass))) {
+            new_wifi_pass[0] = '\0';
         }
         if (force_wifi || strcmp(new_wifi_ssid, updated->wifi_ssid) != 0 || strcmp(new_wifi_pass, updated->wifi_password) != 0) {
             has_wifi_change = true;

@@ -101,12 +101,14 @@ function browserDevices(bleState: BleState, serialState: SerialState, tokens: Re
   return ids.map((id) => {
     const usb = id === usbId && serialState.status === "open";
     const bleUp = id === bleName && bleState.status === "connected";
+    // A short Bluetooth drop (the stick's radio was busy) is not "offline": keep the page instead of flickering
+    const bleRetrying = id === bleName && bleState.status === "reconnecting";
     const transports = [...(usb ? ["usb"] : []), ...(bleUp ? ["ble"] : [])];
     return {
       id,
       name: id === USB_UNKNOWN ? "USB-C stick" : id,
       kind: "hardware",
-      online: usb || bleUp,
+      online: usb || bleUp || bleRetrying,
       paired: Boolean(tokens[id]),
       transports,
       active_transport: usb ? "usb" : bleUp ? "ble" : null,

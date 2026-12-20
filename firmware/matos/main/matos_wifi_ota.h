@@ -15,6 +15,7 @@ typedef struct {
     bool connected;    // Associated + got IP
     char ssid[33];
     char ip[20];
+    char wifi_err[24];  // why the last join failed ("" = no error); the radio gives up after a few rounds
     char ota_status[48];
     char ota_detail[36];
     matos_ota_mode_t ota_mode;

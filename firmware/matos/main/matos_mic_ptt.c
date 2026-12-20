@@ -1028,7 +1028,7 @@ bool matos_ble_ota_run_session(void) {
             bool auth_ok = true;
             if (cfg) {
                 matos_config_get(cfg);
-                if (strlen(cfg->pair_token) > 0 && strcmp(cfg->pair_token, s_ble_ota.start_token) != 0) {
+                if (strlen(cfg->pair_token) > 0 && !matos_config_pair_token_ok(s_ble_ota.start_token)) {
                     auth_ok = false;
                 }
                 free(cfg);
