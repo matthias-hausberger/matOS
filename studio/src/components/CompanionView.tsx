@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Bluetooth, Check, Link2, Lock, Plus, Smartphone, Usb, X } from "lucide-react";
+import { Bluetooth, Check, Link2, Lock, Plus, Smartphone, Trash2, Usb, X } from "lucide-react";
 import { bluetoothSupported, serialSupported } from "../companion/env";
 import type { CompanionController } from "../companion/useCompanion";
 import { evaluateCompatibility } from "../companion/version";
@@ -172,14 +172,28 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setConnectOpen(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-600 text-white shadow-xs cursor-pointer shrink-0"
-            >
-              <Link2 className="w-3.5 h-3.5" />
-              Connect
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                title="Remove this stick and its pairing from this browser"
+                onClick={() => {
+                  if (window.confirm(`Forget ${selectedDevice.name}? You can pair it again later with a code from the stick.`))
+                    void c.forget(selectedDevice.id);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold text-fg-muted hover:text-rose-600 dark:hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Forget
+              </button>
+              <button
+                type="button"
+                onClick={() => setConnectOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-sky-500 hover:bg-sky-600 text-white shadow-xs cursor-pointer"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                Connect
+              </button>
+            </div>
           </section>
         )}
         {connectOpen && selectedDevice && (

@@ -776,6 +776,44 @@ bool matos_config_pair_token_ok(const char *token) {
     return ok;
 }
 
+bool matos_config_revoke_pair_token(const char *token, int *left) {
+    if (left) *left = 0;
+    if (s_cfg_mu) xSemaphoreTake(s_cfg_mu, portMAX_DELAY);
+    if (!pair_token_ok_locked(token)) {
+        if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
+        return false;
+    }
+    // Remaining tokens, newest first: the first becomes the current token, the rest stay in the old list
+    char src[sizeof(s_cfg.pair_token) + sizeof(s_cfg.pair_tokens_old) + 2];
+    snprintf(src, sizeof(src), "%s,%s", s_cfg.pair_token, s_cfg.pair_tokens_old);
+    char cur[sizeof(s_cfg.pair_token)] = "";
+    char rest[sizeof(s_cfg.pair_tokens_old)] = "";
+    int n = 0;
+    for (char *save = NULL, *t = strtok_r(src, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+        if (!*t || strcmp(t, token) == 0) continue;
+        if (n == 0) {
+            snprintf(cur, sizeof(cur), "%s", t);
+        } else if (strlen(rest) + strlen(t) + 2 <= sizeof(rest)) {
+            if (rest[0]) strcat(rest, ",");
+            strcat(rest, t);
+        }
+        n++;
+    }
+    // Updating s_cfg first makes config_save_impl see an unchanged current token, so it keeps `rest` as is
+    snprintf(s_cfg.pair_token, sizeof(s_cfg.pair_token), "%s", cur);
+    snprintf(s_cfg.pair_tokens_old, sizeof(s_cfg.pair_tokens_old), "%s", rest);
+    if (s_cfg_mu) xSemaphoreGive(s_cfg_mu);
+
+    matos_config_t *snap = calloc(1, sizeof(matos_config_t));
+    if (snap) {
+        matos_config_get(snap);
+        matos_config_save(snap);
+        free(snap);
+    }
+    if (left) *left = n;
+    return true;
+}
+
 const char *matos_update_channel_name(uint8_t ch) {
     return ch == MATOS_CH_ALPHA ? "alpha" : ch == MATOS_CH_BETA ? "beta" : "stable";
 }

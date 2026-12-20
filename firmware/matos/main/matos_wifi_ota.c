@@ -309,17 +309,12 @@ static void handle_studio_udp_packet(int sock, const struct sockaddr_in *from, c
             }
         }
     } else if (strcmp(c, "unpair") == 0) {
-        // Only the Studio holding this stick's pairing token may unpair it
-        matos_config_t *cfg = calloc(1, sizeof(matos_config_t));
-        if (cfg) {
-            matos_config_get(cfg);
-            bool ok_unpair = matos_config_pair_token_ok(tok);
-            free(cfg);
-            if (ok_unpair) {
-                s_pend_studio.kind = 2;
-            } else {
-                ESP_LOGW(TAG, "Rejected unpair without the matching pairing token");
-            }
+        // Only a Studio holding one of this stick's pairing tokens may unpair, and only its own pairing
+        if (matos_config_pair_token_ok(tok)) {
+            snprintf(s_pend_studio.token, sizeof(s_pend_studio.token), "%s", tok);
+            s_pend_studio.kind = 2;
+        } else {
+            ESP_LOGW(TAG, "Rejected unpair without the matching pairing token");
         }
     }
 
@@ -812,7 +807,13 @@ void matos_wifi_poll_pending(void) {
         apply_studio_info(q.token, q.name, q.host, q.port, q.audio_port);
     } else if (s_pend_studio.kind == 2) {
         s_pend_studio.kind = 0;
-        clear_pairing_nvs("Unpaired by Studio");
+        int left = 0;
+        if (matos_config_revoke_pair_token(s_pend_studio.token, &left) && left > 0) {
+            sync_pair_state_from_config();
+            ESP_LOGI(TAG, "One Companion unpaired, %d pairing(s) left", left);
+        } else {
+            clear_pairing_nvs("Unpaired by Studio");
+        }
     }
     // 1. Start network services safely on app_main() 8KB stack (never inside sys_evt!)
     if (s_wifi_just_connected) {

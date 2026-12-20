@@ -107,6 +107,8 @@ void matos_config_get_app_order(uint8_t out[8]); // Bit indices in Home order (e
 esp_err_t matos_config_save(const matos_config_t *cfg);
 char *matos_config_build_json(bool full); // caller frees
 bool matos_config_pair_token_ok(const char *token); // true iff the stick is paired and token matches any pairing
+// Removes one Companion's pairing token; returns false if unknown. *left = pairings still valid afterwards.
+bool matos_config_revoke_pair_token(const char *token, int *left);
 bool matos_config_is_paired(void);                 // true iff a pair token is stored
 bool matos_config_apply_json(const char *json_str, bool trusted_local);
 void matos_config_start_http_server(void);
