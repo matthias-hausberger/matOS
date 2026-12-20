@@ -124,6 +124,10 @@ export const DeploySection: React.FC<DeploySectionProps> = ({
   const [forgetting, setForgetting] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [channelError, setChannelError] = useState<string | null>(null);
+  // A new version on the stick means the update finished: drop the "downloading / sent" note
+  useEffect(() => {
+    setOtaResult(null);
+  }, [deviceVersion]);
   const channels = c.isWeb || !matos?.idf_installed ? CHANNELS : [LOCAL_CHANNEL, ...CHANNELS];
   const currentChannel = summary.channelLabel as ReleaseChannel;
 
@@ -278,7 +282,8 @@ export const DeploySection: React.FC<DeploySectionProps> = ({
                 </div>
                 <p className="text-[11px] text-fg-muted mt-0.5">
                   Channel: <strong className="text-fg-secondary capitalize">{summary.channelLabel}</strong> · Stick{" "}
-                  {deviceVersion ? `v${deviceVersion}` : "—"} → v{latestVersion || "?"}
+                  {deviceVersion ? `v${deviceVersion}` : "—"}
+                  {isNewAvailable || !deviceVersion ? ` → v${latestVersion || "?"}` : " · up to date"}
                 </p>
               </div>
             </div>
@@ -310,14 +315,24 @@ export const DeploySection: React.FC<DeploySectionProps> = ({
                 disabled={!path || busy}
                 onClick={handleUpdate}
                 title={path ? undefined : "Pair the stick and connect it over Bluetooth or USB-C first"}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-600 dark:hover:bg-emerald-400 text-white disabled:opacity-40 shadow-xs cursor-pointer"
+                className={
+                  isNewAvailable || !deviceVersion
+                    ? "inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-600 dark:hover:bg-emerald-400 text-white disabled:opacity-40 shadow-xs cursor-pointer"
+                    : "inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl text-[11px] font-semibold bg-surface hover:bg-surface-2 text-fg-secondary border border-border disabled:opacity-40 cursor-pointer"
+                }
               >
                 {updating || c.buildingMatos ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <ArrowUpCircle className="w-3.5 h-3.5" />
                 )}
-                {updating ? "Updating…" : isNewAvailable && latestVersion ? `${updateLabel} → v${latestVersion}` : updateLabel}
+                {updating
+                  ? "Updating…"
+                  : isNewAvailable && latestVersion
+                  ? `${updateLabel} → v${latestVersion}`
+                  : deviceVersion
+                  ? updateLabel.replace("Update", "Reinstall")
+                  : updateLabel}
               </button>
             </div>
           </div>
