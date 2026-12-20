@@ -837,7 +837,7 @@ static void render_settings_autooff(int autooff_sel, const bsp_buttons_t *btn,
 
 static void render_settings_pair(const bsp_buttons_t *btn, const bsp_power_data_t *pwr,
                                  const matos_net_state_t *net, const matos_mic_state_t *mic,
-                                 const matos_pair_state_t *pair, uint8_t pair_sel) {
+                                 const matos_pair_state_t *pair, uint8_t pair_sel, bool unpair_confirm) {
     gfx_clear(COL_BG);
     draw_status_bar("PAIRING", pwr, net, mic);
 
@@ -867,8 +867,23 @@ static void render_settings_pair(const bsp_buttons_t *btn, const bsp_power_data_
         gfx_text(16, 191, mic->ble_connected ? "BLE: CONNECTED" : "BLE: ADV ON", mic->ble_connected ? COL_SKY : COL_DIM, 1);
 
         draw_footer("NewCode", "Cancel", btn);
+    } else if (pair->paired && unpair_confirm) {
+        // Unpair all asks once more: every Companion loses access
+        gfx_fill_round_rect(8, 28, BSP_LCD_W - 16, 36, 10, COL_ROSE_DK);
+        gfx_draw_round_rect(8, 28, BSP_LCD_W - 16, 36, 10, COL_ROSE);
+        gfx_text_centered(39, "UNPAIR ALL?", COL_ROSE, 1);
+
+        gfx_fill_round_rect(8, 72, BSP_LCD_W - 16, 100, 10, COL_CARD);
+        gfx_draw_round_rect(8, 72, BSP_LCD_W - 16, 100, 10, COL_BORDER);
+        gfx_text(16, 84, "Every Companion", COL_TEXT, 1);
+        gfx_text(16, 100, "loses access and", COL_TEXT, 1);
+        gfx_text(16, 116, "must pair again", COL_TEXT, 1);
+        gfx_text(16, 132, "with a new code.", COL_TEXT, 1);
+        gfx_text(16, 152, "Hold M5: unpair", COL_ROSE, 1);
+
+        draw_footer("Unpair", "Cancel", btn);
     } else if (pair->paired) {
-        // Paired State: last paired Companion + "Pair another" (earlier pairings stay valid) or "Unpair all"
+        // Paired State: last paired Companion + "Pair" (earlier pairings stay valid) or "Unpair all"
         gfx_fill_round_rect(8, 28, BSP_LCD_W - 16, 36, 10, COL_GREEN_DK);
         gfx_draw_round_rect(8, 28, BSP_LCD_W - 16, 36, 10, COL_GREEN);
         gfx_text_centered(39, "PAIRED", COL_GREEN, 1);
@@ -886,7 +901,7 @@ static void render_settings_pair(const bsp_buttons_t *btn, const bsp_power_data_
         const bool add_sel = (pair_sel == 0);
         gfx_fill_round_rect(8, 148, BSP_LCD_W - 16, 26, 8, add_sel ? COL_TEAL_DK : COL_SURFACE);
         gfx_draw_round_rect(8, 148, BSP_LCD_W - 16, 26, 8, add_sel ? COL_TEAL : COL_BORDER);
-        gfx_text_centered(157, "PAIR ANOTHER", add_sel ? COL_TEXT : COL_MUTED, 1);
+        gfx_text_centered(157, "PAIR", add_sel ? COL_TEXT : COL_MUTED, 1);
         gfx_fill_round_rect(8, 180, BSP_LCD_W - 16, 26, 8, add_sel ? COL_SURFACE : COL_ROSE_DK);
         gfx_draw_round_rect(8, 180, BSP_LCD_W - 16, 26, 8, add_sel ? COL_BORDER : COL_ROSE);
         gfx_text_centered(189, "UNPAIR ALL", add_sel ? COL_MUTED : COL_ROSE, 1);
@@ -2496,7 +2511,8 @@ void app_main(void) {
     int settings_sel = 0;
     int studio_sel = 0;
     uint8_t upd_ch_sel = 0;
-    uint8_t pair_sel = 0; // paired Pairing screen: 0 = Pair another, 1 = Unpair all
+    uint8_t pair_sel = 0; // paired Pairing screen: 0 = Pair, 1 = Unpair all
+    bool unpair_confirm = false;
     int radio_sel = 0;
     int display_sel = 0;
     int autooff_sel = 0;
@@ -3125,6 +3141,7 @@ void app_main(void) {
                     if (studio_sel == 0) {
                         screen = SCREEN_SET_PAIR;
                         pair_sel = 0;
+                        unpair_confirm = false;
                     } else {
                         screen = SCREEN_SET_SW_UPDATE;
                         matos_sw_check(MATOS_VERSION);
@@ -3267,6 +3284,17 @@ void app_main(void) {
                         screen = SCREEN_SET_STUDIO;
                         last_render_hash = 0xFFFFFFFFu;
                     }
+                } else if (unpair_confirm) {
+                    if (btn.a_long_press) {
+                        matos_pair_unpair();
+                        unpair_confirm = false;
+                        pair_sel = 0;
+                        last_render_hash = 0xFFFFFFFFu;
+                    }
+                    if (btn.b_long_press || btn.a_short_press || btn.b_short_press || !pair.paired) {
+                        unpair_confirm = false;
+                        last_render_hash = 0xFFFFFFFFu;
+                    }
                 } else {
                     if (pair.paired && (btn.a_short_press || btn.b_short_press)) {
                         pair_sel ^= 1;
@@ -3274,11 +3302,11 @@ void app_main(void) {
                     }
                     if (btn.a_long_press) {
                         if (pair.paired && pair_sel == 1) {
-                            matos_pair_unpair();
+                            unpair_confirm = true;
                         } else {
                             matos_pair_start(); // a new pairing keeps the earlier ones valid
+                            pair_sel = 0;
                         }
-                        pair_sel = 0;
                         last_render_hash = 0xFFFFFFFFu;
                     }
                     if (btn.b_long_press) {
@@ -3712,7 +3740,7 @@ void app_main(void) {
             } else if (screen == SCREEN_SET_PAIR) {
                 h ^= (uint32_t)pair.paired * 19u + (uint32_t)pair.pairing * 37u + (uint32_t)pair.studio_seen * 53u
                    + (uint32_t)pair.code[0] * 11u + (uint32_t)pair.code[3] * 29u + (uint32_t)pair.studio_host[0] * 17u
-                   + (uint32_t)mic.ble_connected * 71u + (uint32_t)mic.last_ble_msg[0] * 13u + (uint32_t)pair_sel * 97u;
+                   + (uint32_t)mic.ble_connected * 71u + (uint32_t)mic.last_ble_msg[0] * 13u + (uint32_t)pair_sel * 97u + (uint32_t)unpair_confirm * 89u;
             } else if (screen == SCREEN_SET_SW_UPDATE || screen == SCREEN_SET_UPDATE_CHANNEL) {
                 h ^= (uint32_t)upd_ch_sel * 41u + (uint32_t)screen * 7u;
                 for (const char *p = net.wifi_err; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
@@ -3769,7 +3797,7 @@ void app_main(void) {
                         render_settings_radios(radio_sel, &btn, &pwr, &net, &mic);
                         break;
                     case SCREEN_SET_PAIR:
-                        render_settings_pair(&btn, &pwr, &net, &mic, &pair, pair_sel);
+                        render_settings_pair(&btn, &pwr, &net, &mic, &pair, pair_sel, unpair_confirm);
                         break;
                     case SCREEN_SET_SW_UPDATE:
                         render_sw_update(&btn, &pwr, &net, &mic);

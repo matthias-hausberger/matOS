@@ -14,7 +14,9 @@ const WRITE_CHUNK = 160; // JSON writes with response stay well below the ATT MT
 const OTA_CHUNK = 177; // OTA data per write-without-response packet (+5 B header fits a 185 B MTU)
 const OTA_WINDOW = 8192;
 
-export type BleStatus = "idle" | "connecting" | "connected" | "reconnecting";
+// reconnecting: a short drop, the stick still counts as online. waiting: the stick is off or asleep; this browser
+// reconnects on its own as soon as it is back.
+export type BleStatus = "idle" | "connecting" | "connected" | "reconnecting" | "waiting";
 
 export interface BleState {
   status: BleStatus;
@@ -57,6 +59,28 @@ const dec = new TextDecoder();
 
 function sleep(ms: number) {
   return new Promise((r) => window.setTimeout(r, ms));
+}
+
+/** Background tabs get throttled Bluetooth: retry once the tab is visible again. */
+function whenVisible(): Promise<void> {
+  if (document.visibilityState === "visible") return Promise.resolve();
+  return new Promise((resolve) => {
+    const on = () => {
+      if (document.visibilityState !== "visible") return;
+      document.removeEventListener("visibilitychange", on);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", on);
+  });
+}
+
+const LAST_DEVICE_KEY = "matos.ble.last"; // stick to restore after a page reload; cleared by Disconnect
+
+function friendlyBleError(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/cancel|disconnected|unknown reason|connection failed|NetworkError/i.test(msg))
+    return "The stick did not answer over Bluetooth. Wake it with a button press, keep it nearby and try again.";
+  return msg;
 }
 
 /** Waits for text messages (OTA notifications) one at a time, with a timeout. */
@@ -116,6 +140,8 @@ export class BleLink {
   private chars = new Map<string, BluetoothRemoteGATTCharacteristic>();
   private gattQueue: Promise<unknown> = Promise.resolve();
   private manualDisconnect = false;
+  private looping = false;
+  private wakeLoop: (() => void) | null = null;
   private otaQueue: MessageQueue | null = null;
   /**
    * An update started on the stick itself (Settings -> Studio -> Studio Update) asks for the image with BLE_READY.
@@ -156,10 +182,32 @@ export class BleLink {
       optionalServices: [MATOS_SERVICE],
     });
     await this.attach(device);
+    if (device.name) localStorage.setItem(LAST_DEVICE_KEY, device.name);
+  }
+
+  /**
+   * After a page reload: reconnects to the stick this browser used last without the picker. Chrome remembers the
+   * permission; getDevices() is missing in browsers that do not, then the user clicks Connect as before.
+   */
+  async restore(): Promise<boolean> {
+    const name = localStorage.getItem(LAST_DEVICE_KEY);
+    const bt = navigator.bluetooth as (Bluetooth & { getDevices?: () => Promise<BluetoothDevice[]> }) | undefined;
+    if (!name || !bt?.getDevices || this.device) return false;
+    const device = (await bt.getDevices().catch(() => [] as BluetoothDevice[])).find((d) => d.name === name);
+    if (!device || this.device) return false;
+    this.device = device;
+    this.manualDisconnect = false;
+    device.removeEventListener("gattserverdisconnected", this.onDisconnected);
+    device.addEventListener("gattserverdisconnected", this.onDisconnected);
+    this.set({ status: "reconnecting", name, error: null });
+    void this.reconnectLoop(0);
+    return true;
   }
 
   async disconnect(): Promise<void> {
+    localStorage.removeItem(LAST_DEVICE_KEY);
     this.manualDisconnect = true;
+    this.wakeLoop?.();
     this.device?.gatt?.disconnect();
     this.reset("idle");
   }
@@ -172,7 +220,7 @@ export class BleLink {
     this.ctrlRx = "";
     this.proxyRx = "";
     // While reconnecting it is still the same stick: keep its version so the page does not flash "no firmware"
-    const version = status === "reconnecting" ? this.snapshot.version : null;
+    const version = status === "reconnecting" || status === "waiting" ? this.snapshot.version : null;
     this.set({ status, version, canReadConfig: false, hasOta: false, hasWalkie: false, error });
   }
 
@@ -190,32 +238,63 @@ export class BleLink {
       await this.setupGatt(device);
     } catch (e) {
       device.gatt?.disconnect();
-      this.reset("idle", e instanceof Error ? e.message : String(e));
-      throw e;
+      const msg = friendlyBleError(e);
+      this.reset("idle", msg);
+      throw new Error(msg);
     }
   }
 
   private onDisconnected = () => {
+    if (this.looping) return; // a failed reconnect attempt, the loop carries on
     const wasConnected = this.snapshot.status === "connected";
     this.reset(this.manualDisconnect ? "idle" : "reconnecting");
     if (!this.manualDisconnect && wasConnected) void this.reconnectLoop();
   };
 
-  /** Rides out short drops (a stick rebooting after an update); gives up after a few attempts. */
-  private async reconnectLoop() {
+  /**
+   * Reconnects until it works or the user disconnects: quick retries for about a minute (display off, a reboot after
+   * an update), then "waiting" with a retry every 10 s, plus an immediate one whenever the stick advertises again.
+   */
+  private async reconnectLoop(firstDelay = 1500) {
     const device = this.device;
-    for (let attempt = 0; attempt < 5 && device && !this.manualDisconnect && this.device === device; attempt++) {
-      await sleep(Math.min(15000, 1500 * (attempt + 1)));
-      if (this.manualDisconnect || this.device !== device || this.connected) return;
-      try {
-        await this.setupGatt(device);
-        return;
-      } catch {
-        // try again
+    if (!device || this.looping) return;
+    this.looping = true;
+    const onAdvert = () => this.wakeLoop?.();
+    const watch = new AbortController();
+    let watching = false;
+    try {
+      const started = Date.now();
+      let delay = firstDelay;
+      while (!this.manualDisconnect && this.device === device && !this.connected) {
+        await Promise.race([sleep(delay), new Promise<void>((r) => (this.wakeLoop = r))]);
+        this.wakeLoop = null;
+        await whenVisible();
+        if (this.manualDisconnect || this.device !== device || this.connected) return;
+        try {
+          await this.setupGatt(device);
+          return;
+        } catch {
+          device.gatt?.disconnect();
+        }
+        if (Date.now() - started > 60000) {
+          if (this.snapshot.status !== "waiting") this.reset("waiting");
+          delay = 10000;
+          if (!watching && "watchAdvertisements" in device) {
+            device.addEventListener("advertisementreceived", onAdvert);
+            watching = await device
+              .watchAdvertisements({ signal: watch.signal })
+              .then(() => true)
+              .catch(() => false);
+          }
+        } else {
+          delay = Math.min(10000, delay + 2000);
+        }
       }
-    }
-    if (this.device === device && !this.connected && !this.manualDisconnect) {
-      this.reset("idle", "Lost the Bluetooth connection. Click Connect to try again.");
+    } finally {
+      this.looping = false;
+      this.wakeLoop = null;
+      device.removeEventListener("advertisementreceived", onAdvert);
+      if (watching) watch.abort();
     }
   }
 

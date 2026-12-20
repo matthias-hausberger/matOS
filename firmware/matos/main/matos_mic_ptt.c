@@ -234,14 +234,15 @@ static void apply_ble_conn_params(bool fast) {
         upd.latency = 0;
         upd.supervision_timeout = 400; // 4.0 s
     } else {
-        // Ultra-low-power Standby: 400-500 ms * (latency 3 + 1) = 1.6-2.0 s effective wake (Apple CoreBluetooth compliant)
-        upd.itvl_min = 320;
-        upd.itvl_max = 400;
+        // Low-power standby: 200-250 ms * (latency 3 + 1) = ~1 s effective. Apple needs timeout > 3x that; 6 s also
+        // rides out ~5 missed events while Wi-Fi shares the radio (2 s effective dropped the link after 2 misses).
+        upd.itvl_min = 160;
+        upd.itvl_max = 200;
         upd.latency = 3;
         upd.supervision_timeout = 600; // 6.0 s
     }
     int rc = ble_gap_update_params(s_conn_handle, &upd);
-    ESP_LOGI(TAG, "BLE conn interval -> %s (rc=%d)", fast ? "FAST 15ms" : "STANDBY 400-500ms/lat3", rc);
+    ESP_LOGI(TAG, "BLE conn interval -> %s (rc=%d)", fast ? "FAST 15ms" : "STANDBY 200-250ms/lat3", rc);
 }
 
 static int gatt_proxy_access_cb(uint16_t conn_handle, uint16_t attr_handle,

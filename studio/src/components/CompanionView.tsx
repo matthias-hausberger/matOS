@@ -168,7 +168,9 @@ export const CompanionView: React.FC<{ c: CompanionController }> = ({ c }) => {
               <div className="min-w-0 space-y-1">
                 <h3 className="text-sm font-bold text-fg">{selectedDevice.name} is not connected</h3>
                 <p className="text-xs text-fg-secondary leading-relaxed">
-                  Connect it over Bluetooth{c.isWeb ? "" : ", Wi-Fi"} or USB-C to see its firmware, tools and settings.
+                  {c.bleState.status === "waiting" && c.bleState.name === selectedDevice.id
+                    ? "Bluetooth reconnects automatically as soon as the stick is awake and nearby."
+                    : `Connect it over Bluetooth${c.isWeb ? "" : ", Wi-Fi"} or USB-C to see its firmware, tools and settings.`}
                 </p>
               </div>
             </div>

@@ -195,6 +195,9 @@ function mergePtt(ble: PttStatus, server: CompanionAudioStatus | null): PttStatu
 
 export function useCompanion(local: LocalServer | null) {
   const bleState = useBleState();
+  useEffect(() => {
+    void ble.restore();
+  }, []);
   const serialState = useSerialState();
   const [tokens, setTokens] = useState<Record<string, string>>(() => allTokens());
   const [selectedId, setSelectedId] = useState<string>(() => localStorage.getItem(DEVICE_KEY) || "");
