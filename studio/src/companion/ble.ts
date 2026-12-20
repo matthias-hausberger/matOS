@@ -74,7 +74,14 @@ function whenVisible(): Promise<void> {
   });
 }
 
-const LAST_DEVICE_KEY = "matos.ble.last"; // stick to restore after a page reload; cleared by Disconnect
+const LAST_DEVICE_KEY = "matos.ble.last"; // {id, name} of the stick to restore after a page reload; cleared by Disconnect
+
+/** Connection events in the browser console (DevTools), with Chrome's raw errors, to diagnose drops. */
+function bleLog(msg: string, err?: unknown) {
+  const t = new Date().toLocaleTimeString();
+  if (err === undefined) console.info(`[MatOS BLE ${t}] ${msg}`);
+  else console.warn(`[MatOS BLE ${t}] ${msg}:`, err instanceof Error ? `${err.name}: ${err.message}` : err);
+}
 
 function friendlyBleError(e: unknown): string {
   const msg = e instanceof Error ? e.message : String(e);
@@ -181,8 +188,9 @@ export class BleLink {
       filters: name ? [{ name }] : [{ services: [MATOS_SERVICE] }, { namePrefix: "MatOS" }],
       optionalServices: [MATOS_SERVICE],
     });
+    bleLog(`picked ${device.name} (id ${device.id})`);
     await this.attach(device);
-    if (device.name) localStorage.setItem(LAST_DEVICE_KEY, device.name);
+    localStorage.setItem(LAST_DEVICE_KEY, JSON.stringify({ id: device.id, name: device.name || "" }));
   }
 
   /**
@@ -190,11 +198,27 @@ export class BleLink {
    * permission; getDevices() is missing in browsers that do not, then the user clicks Connect as before.
    */
   async restore(): Promise<boolean> {
-    const name = localStorage.getItem(LAST_DEVICE_KEY);
+    let last: { id?: string; name?: string } = {};
+    try {
+      last = JSON.parse(localStorage.getItem(LAST_DEVICE_KEY) || "{}");
+    } catch {
+      // older entry (plain name) or broken: nothing to restore
+    }
     const bt = navigator.bluetooth as (Bluetooth & { getDevices?: () => Promise<BluetoothDevice[]> }) | undefined;
-    if (!name || !bt?.getDevices || this.device) return false;
-    const device = (await bt.getDevices().catch(() => [] as BluetoothDevice[])).find((d) => d.name === name);
-    if (!device || this.device) return false;
+    if (!last.id) return false;
+    if (!bt?.getDevices) {
+      bleLog("restore: getDevices() not available in this browser, click Connect after a reload");
+      return false;
+    }
+    if (this.device) return false;
+    // By id: the browser may remember the same stick name more than once (e.g. under an old Bluetooth address)
+    const device = (await bt.getDevices().catch(() => [] as BluetoothDevice[])).find((d) => d.id === last.id);
+    if (!device || this.device) {
+      bleLog(`restore: ${last.name} (id ${last.id}) is not among the devices this site may use`);
+      return false;
+    }
+    const name = device.name || last.name || "MatOS";
+    bleLog(`restore: reconnecting to ${name} (id ${device.id})`);
     this.device = device;
     this.manualDisconnect = false;
     device.removeEventListener("gattserverdisconnected", this.onDisconnected);
@@ -205,6 +229,7 @@ export class BleLink {
   }
 
   async disconnect(): Promise<void> {
+    bleLog("disconnect requested by the user");
     localStorage.removeItem(LAST_DEVICE_KEY);
     this.manualDisconnect = true;
     this.wakeLoop?.();
@@ -237,6 +262,7 @@ export class BleLink {
     try {
       await this.setupGatt(device);
     } catch (e) {
+      bleLog(`connect to ${device.name} failed`, e);
       device.gatt?.disconnect();
       const msg = friendlyBleError(e);
       this.reset("idle", msg);
@@ -247,6 +273,8 @@ export class BleLink {
   private onDisconnected = () => {
     if (this.looping) return; // a failed reconnect attempt, the loop carries on
     const wasConnected = this.snapshot.status === "connected";
+    const by = this.manualDisconnect ? ", by the user" : "";
+    bleLog(`link closed (was ${this.snapshot.status}${by}, tab ${document.visibilityState})`);
     this.reset(this.manualDisconnect ? "idle" : "reconnecting");
     if (!this.manualDisconnect && wasConnected) void this.reconnectLoop();
   };
@@ -259,32 +287,45 @@ export class BleLink {
     const device = this.device;
     if (!device || this.looping) return;
     this.looping = true;
-    const onAdvert = () => this.wakeLoop?.();
+    const onAdvert = () => {
+      if (this.wakeLoop) bleLog("stick advertises again: reconnecting now");
+      this.wakeLoop?.();
+    };
     const watch = new AbortController();
     let watching = false;
     try {
       const started = Date.now();
       let delay = firstDelay;
+      let attempt = 0;
       while (!this.manualDisconnect && this.device === device && !this.connected) {
         await Promise.race([sleep(delay), new Promise<void>((r) => (this.wakeLoop = r))]);
         this.wakeLoop = null;
         await whenVisible();
         if (this.manualDisconnect || this.device !== device || this.connected) return;
         try {
+          bleLog(`reconnect attempt ${++attempt}`);
           await this.setupGatt(device);
+          bleLog(`reconnected after ${attempt} attempt(s)`);
           return;
-        } catch {
+        } catch (e) {
+          bleLog(`reconnect attempt ${attempt} failed`, e);
           device.gatt?.disconnect();
         }
         if (Date.now() - started > 60000) {
-          if (this.snapshot.status !== "waiting") this.reset("waiting");
+          if (this.snapshot.status !== "waiting") {
+            bleLog("stick unreachable for 1 min: waiting, retry every 10 s");
+            this.reset("waiting");
+          }
           delay = 10000;
           if (!watching && "watchAdvertisements" in device) {
             device.addEventListener("advertisementreceived", onAdvert);
             watching = await device
               .watchAdvertisements({ signal: watch.signal })
               .then(() => true)
-              .catch(() => false);
+              .catch((e) => {
+                bleLog("watchAdvertisements() unavailable, polling only", e);
+                return false;
+              });
           }
         } else {
           delay = Math.min(10000, delay + 2000);

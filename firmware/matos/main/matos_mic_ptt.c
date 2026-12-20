@@ -485,11 +485,24 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
             if (s_ble_ota.active && s_ble_ota_evt) {
                 xSemaphoreGive(s_ble_ota_evt);
             }
-            ESP_LOGI(TAG, "BLE client disconnected");
+            // 0x208 supervision timeout (link lost), 0x213 closed by the computer, 0x216 closed by the stick,
+            // 0x23d MIC failure / 0x206 key missing (encryption), 0x23e connection never established
+            ESP_LOGI(TAG, "BLE client disconnected (reason 0x%03x)", event->disconnect.reason);
             if (s_ble_wanted && !s_ble_sim_blocked) {
                 ble_advertise();
             }
             return 0;
+
+        case BLE_GAP_EVENT_REPEAT_PAIRING: {
+            // The stick keeps no bonds across reboots, so a computer that paired before comes back with stale keys:
+            // drop them and let it pair again instead of failing the connection
+            struct ble_gap_conn_desc desc;
+            if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+                ble_store_util_delete_peer(&desc.peer_id_addr);
+            }
+            ESP_LOGI(TAG, "BLE repeat pairing: old keys dropped, pairing again");
+            return BLE_GAP_REPEAT_PAIRING_RETRY;
+        }
 
         case BLE_GAP_EVENT_SUBSCRIBE:
             if (event->subscribe.attr_handle == s_audio_val_handle) {
