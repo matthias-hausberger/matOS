@@ -32,6 +32,7 @@ void matos_mic_set_ptt(bool active);
 void matos_mic_get_state(matos_mic_state_t *out);
 bool matos_ble_proxy_ready(void);
 bool matos_ble_is_connected(void);
+void matos_ble_yield_radio(bool yield); // slow link timing while Wi-Fi needs the shared radio (Wi-Fi update)
 void matos_ble_ota_notify(const char *msg);
 bool matos_ble_ota_run_session(void);
 bool matos_ble_walkie_send(const uint8_t *data, uint16_t len);

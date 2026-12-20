@@ -51,6 +51,7 @@ void matos_wifi_init(void);
 void matos_wifi_request(void);   // Power on Wi-Fi & connect (on-demand)
 void matos_wifi_touch_demand(void); // Reset on-demand idle timer (call during active Wi-Fi use)
 void matos_wifi_tick_idle(bool allow_sleep); // Auto-sleep Wi-Fi after idle window when on battery
+void matos_wifi_hold_off(bool hold); // Wi-Fi off and kept off (Bluetooth update owns the radio); release does not reconnect
 void matos_wifi_pause_for_espnow(bool pause); // Pause STA Wi-Fi & lock RF channel 1 for ESP-NOW Walkie-Talkie
 bool matos_wifi_self_heal(const char *reason); // Recycle Wi-Fi/DHCP/lwIP stack after HTTP -1 or OTA stall
 void matos_wifi_sleep(void);     // Disconnect & power off Wi-Fi radio (on sleep / idle)

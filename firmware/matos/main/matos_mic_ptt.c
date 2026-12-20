@@ -90,6 +90,7 @@ static uint8_t s_own_addr_type = 0;
 static bool s_mic_enabled = false;
 static bool s_ble_wanted = false;
 static bool s_ble_standby = false;
+static volatile bool s_ble_yield = false; // Wi-Fi update running: keep the link on its slow timing
 static bool s_ble_fast_active = true;
 static bool s_ble_sim_blocked = false;
 static bool s_ble_inited = false;
@@ -326,7 +327,7 @@ static void cfg_tx_worker(void *arg) {
                 if (off + n < len) vTaskDelay(pdMS_TO_TICKS(10));
             }
             ESP_LOGI(TAG, "BLE get_config: sent %u B", (unsigned)len);
-            if (s_ble_standby && !s_state.ptt_active && !s_proxy_in_flight && !s_ble_ota.active) {
+            if ((s_ble_standby || s_ble_yield) && !s_state.ptt_active && !s_proxy_in_flight && !s_ble_ota.active) {
                 apply_ble_conn_params(false);
             }
             heap_caps_free(tx);
@@ -462,8 +463,8 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg) {
             if (event->connect.status == 0) {
                 s_conn_handle = event->connect.conn_handle;
                 s_state.ble_connected = true;
-                s_ble_fast_active = s_ble_standby; // force param update
-                apply_ble_conn_params(!s_ble_standby);
+                s_ble_fast_active = (s_ble_standby || s_ble_yield); // force param update
+                apply_ble_conn_params(!(s_ble_standby || s_ble_yield));
                 ESP_LOGI(TAG, "BLE client connected (handle=%d)", s_conn_handle);
             } else {
                 ble_advertise();
@@ -699,7 +700,7 @@ static void mic_stream_task(void *arg) {
                 }
                 was_ptt = false;
                 bsp_mic_set_active(false);
-                if (s_ble_standby && !s_proxy_in_flight) apply_ble_conn_params(false);
+                if ((s_ble_standby || s_ble_yield) && !s_proxy_in_flight) apply_ble_conn_params(false);
                 dc_prev_x = 0.0f;
                 dc_prev_y = 0.0f;
                 s_state.vu_percent = 0;
@@ -833,12 +834,19 @@ void matos_mic_ptt_start(void) {
     }
 }
 
+void matos_ble_yield_radio(bool yield) {
+    s_ble_yield = yield;
+    if (s_state.ble_connected && !s_state.ptt_active && !s_proxy_in_flight && !s_ble_ota.active) {
+        apply_ble_conn_params(!(s_ble_standby || yield));
+    }
+}
+
 void matos_mic_set_ble_standby(bool standby) {
     if (standby == s_ble_standby) return;
     s_ble_standby = standby;
     if (s_state.ble_connected) {
         if (!s_state.ptt_active && !s_proxy_in_flight && !s_ble_ota.active) {
-            apply_ble_conn_params(!standby);
+            apply_ble_conn_params(!(standby || s_ble_yield));
         }
     } else if (s_ble_inited && s_state.ble_ready && s_ble_wanted && !s_ble_sim_blocked) {
         // Refresh advertising interval (slower in standby, faster when awake)
@@ -888,7 +896,7 @@ int matos_ble_http_request(const char *method, const char *url,
     char *wire = cJSON_PrintUnformatted(obj);
     cJSON_Delete(obj);
     if (!wire) {
-        if (s_ble_standby && !s_state.ptt_active) apply_ble_conn_params(false);
+        if ((s_ble_standby || s_ble_yield) && !s_state.ptt_active) apply_ble_conn_params(false);
         xSemaphoreGive(s_proxy_mu);
         return -1;
     }
@@ -900,7 +908,7 @@ int matos_ble_http_request(const char *method, const char *url,
     if (!rx) rx = calloc(1, rx_cap);
     if (!rx) {
         free(wire);
-        if (s_ble_standby && !s_state.ptt_active) apply_ble_conn_params(false);
+        if ((s_ble_standby || s_ble_yield) && !s_state.ptt_active) apply_ble_conn_params(false);
         xSemaphoreGive(s_proxy_mu);
         return -1;
     }
@@ -971,7 +979,7 @@ int matos_ble_http_request(const char *method, const char *url,
     s_proxy_rx_len = 0;
     free(rx);
 
-    if (s_ble_standby && !s_state.ptt_active && !s_ble_ota.active) apply_ble_conn_params(false);
+    if ((s_ble_standby || s_ble_yield) && !s_state.ptt_active && !s_ble_ota.active) apply_ble_conn_params(false);
     xSemaphoreGive(s_proxy_mu);
     return status;
 }
@@ -994,6 +1002,8 @@ bool matos_ble_ota_run_session(void) {
     s_ble_ota.active = true;
     xSemaphoreGive(s_ble_ota_mu);
     xSemaphoreTake(s_ble_ota_evt, 0); // drain stale signal
+    // Wi-Fi and Bluetooth share one radio: Wi-Fi traffic during the transfer starved the link until it dropped
+    matos_wifi_hold_off(true);
 
     // Force fast 15ms BLE connection interval for maximum OTA throughput
     apply_ble_conn_params(true);
@@ -1205,7 +1215,8 @@ bool matos_ble_ota_run_session(void) {
     s_ble_ota.stage = NULL;
     xSemaphoreGive(s_ble_ota_mu);
     free(stage);
-    if (!success && s_ble_standby && !s_state.ptt_active) {
+    matos_wifi_hold_off(false);
+    if (!success && (s_ble_standby || s_ble_yield) && !s_state.ptt_active) {
         apply_ble_conn_params(false);
     }
     return success;

@@ -70,6 +70,7 @@ static esp_netif_t *s_sta_netif = NULL;
 static uint32_t s_subnet_bcast = 0;
 static volatile int64_t s_last_studio_wifi_us = 0;
 static volatile bool s_espnow_paused = false;
+static volatile bool s_wifi_hold = false; // a Bluetooth update owns the shared 2.4 GHz radio
 static volatile bool s_wifi_demand_while_paused = false;
 
 static matos_pair_state_t s_pair = {
@@ -726,7 +727,7 @@ void matos_wifi_request(void) {
         s_wifi_demand_while_paused = true;
         matos_walkie_yield_relay();
     }
-    if (s_wifi_sim_blocked || s_wifi_user_disabled || s_espnow_paused) {
+    if (s_wifi_sim_blocked || s_wifi_user_disabled || s_espnow_paused || s_wifi_hold) {
         s_net.active = false;
         s_net.connecting = false;
         s_net.connected = false;
@@ -1010,6 +1011,21 @@ void matos_wifi_poll_pending(void) {
                 s_wifi_reconnect_at_us = esp_timer_get_time() + 3000000LL;
             }
         }
+    }
+}
+
+void matos_wifi_hold_off(bool hold) {
+    s_wifi_hold = hold;
+    if (!hold || !s_wifi_inited) return;
+    if (s_net.active || s_net.connected || s_net.connecting) {
+        ESP_LOGI(TAG, "Wi-Fi off during the Bluetooth update (shared radio)");
+        s_net.active = false;
+        s_net.connecting = false;
+        s_net.connected = false;
+        s_wifi_reconnect_at_us = 0;
+        strcpy(s_net.ip, "0.0.0.0");
+        esp_wifi_disconnect();
+        esp_wifi_stop();
     }
 }
 
@@ -1821,7 +1837,10 @@ static void ota_worker(void *arg) {
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // A Companion on Bluetooth only watches the progress: give the shared radio to the Wi-Fi download
+        matos_ble_yield_radio(true);
         ota_run();
+        matos_ble_yield_radio(false);
     }
 }
 
